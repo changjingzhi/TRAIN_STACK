@@ -1,0 +1,40 @@
+# 忽略 Python 缓存
+__pycache__/
+*.py[cod]
+*.pyd
+.venv/
+venv/
+env/
+
+# 本地数据（数据库 / 行情 CSV / 导出结果 / 布局）
+data/*.db
+data/*.db-shm
+data/*.db-wal
+data/csv/
+data/export/
+data/layouts/
+data/*.json
+
+# 临时分析产物与截图
+_analysis/
+*.png.tmp
+
+# 参考素材（原软件安装包与截图，版权归原作者，不入库）
+参考软件/
+参考图片/
+
+# 构建产物
+build/
+dist/
+*.spec
+
+# 日志与临时文件
+tests_err.txt
+tests_out.txt
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# 编辑器
+.idea/

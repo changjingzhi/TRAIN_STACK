@@ -1,0 +1,87 @@
+# A股日线交易训练台（TRAIN_STACK）
+
+一款离线运行的 **A 股日线交易复盘/训练工具**：随机抽取标的与起点，只给你一小段历史 K 线，
+之后的行情一天一天推进，你按自己的交易系统下单、记录、复盘。
+
+> 定位：训练「执行」，不是预测。所有成交都按当日收盘价撮合，带手续费、印花税、涨跌停、
+> T+1 与停牌校验，账本可对账。
+
+---
+
+## 功能
+
+| 模块 | 说明 |
+|---|---|
+| 行情数据 | baostock 下载日线（支持全市场批量 / 断点续传 / 增量 / 估值字段），CSV 导入带 13 项校验 |
+| 训练模式 | **随机训练**（随机标的 + 随机起点，起始 K 线 1/2/3 个月可调）、**指定训练**（自选标的与区间） |
+| K 线图 | 自绘蜡烛 + MA/BOLL + 成交量 + MACD/KDJ/RSI/VOL，横竖网格线，**最新一根固定居中** |
+| 交易 | 收盘价成交、佣金/印花税/过户费、100 股整手、涨跌停与一字板、停牌、T+1、现金账本 + 对账 |
+| 复盘 | 底部常驻「每日复盘」面板（走势 / 机会 / 性质 / 打分），随手记录不打断交易 |
+| 记录 | 「交易记录 / 复盘记录 / 决策日志」独立窗口（非模态），下单时自动记录当时的 MACD 信号 |
+| 推进 | 点击「下一交易日」后等待 N 秒（1–600 可调）自动进入下一天，**全程不弹窗**，防连点/防改系统时间 |
+| 导出 | 决策记录（TXT / CSV）、成交、复盘、Markdown 训练报告，可一键全部导出 |
+
+## 截图
+
+> 截图放在 Releases 或本地 `_analysis/`，仓库内不提交（避免体积）。
+
+## 快速开始
+
+环境：**Python 3.13**（3.10+ 均可）、**PySide6 6.11**、pyqtgraph、pandas、numpy、baostock
+
+```powershell
+# 1) 安装依赖
+pip install PySide6 pyqtgraph pandas numpy baostock
+
+# 2) 下载行情（必须显式指定 --end，否则会从系统当天日期逐日回溯）
+python python\fetch_daily.py --universe --exclude-st --max-count 40 `
+       --start 2020-01-01 --end 2025-09-30
+
+# 3) 导入数据库
+python tools\seed.py
+
+# 4) 启动
+python run.py
+```
+
+也可以直接在界面里用「导入 CSV / 批量导入目录」导入已有的日线 CSV。
+
+## 目录结构
+
+```
+run.py                 启动入口
+quant_train/
+  config.py            费率、涨跌停、等待时长、初始资金等默认参数
+  db.py                SQLite 建表与连接（含迁移）
+  importer.py          CSV 解析 + 13 项校验 + 事务合并
+  exporter.py          决策/成交/复盘/报告导出
+  gate.py              推进等待状态机（持久化，防绕过）
+  service.py           会话编排：下单 / 推进 / 决策 / 统计
+  domain/              纯逻辑：费用、撮合、账本、指标、MACD 信号
+  ui/                  PySide6 界面：主窗口、K 线、交易条、记录弹窗、主题
+python/fetch_daily.py  行情下载器（baostock）
+tools/                 数据导入、演示、截图、自测脚本
+tests/                 领域层与 UI 回归测试
+docs/                  使用说明、设计文档
+```
+
+## 测试
+
+```powershell
+python tests\run_tests.py          # 领域层 97 项
+python tests\test_ui_advance.py    # 推进不弹窗 11 项
+python tools\check_records.py      # 记录弹窗 16 项
+python tools\check_cash.py         # 初始资金 9 项
+python tools\check_tradebar.py     # 居中/盈亏框/默认满仓 8 项
+```
+
+## 交易规则（当前实现）
+
+- 成交价 = **当日收盘价**（另可选次日开盘价 / 限价挂单）
+- 佣金万 2.5（最低 5 元）、印花税卖出千 1、过户费十万分之一
+- 100 股整手、涨跌停限价、一字板不可成交、停牌不可交易、T+1 冻结
+- 所有现金变动写入 `cash_ledger`，界面实时「对账正常/异常」
+
+## 许可证
+
+仅供个人学习与交易训练使用。行情数据版权归各数据源所有。
