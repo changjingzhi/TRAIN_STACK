@@ -566,12 +566,25 @@ class ReviewPanel(QtWidgets.QWidget):
         grid.setColumnStretch(3, 1)
         lay.addLayout(grid)
         lay.addStretch(1)
+        self.reset_form()
+
+    def reset_form(self) -> None:
+        """回到「无事发生」的初始状态：机会=没有机会、性质=无操作
+
+        推进到新一天时调用，避免上一天的选择（计划内执行 / 有-已做）被当成默认值
+        """
+        self.cb_q1.setCurrentText("看不清")
+        self.cb_q2.setCurrentText("没有机会")
+        self.cb_q3.setCurrentText("无操作")
+        self.sp_score.setValue(3)
+        self.ed_q4.clear()
+        self.lbl_saved.setText("")
 
     def set_date(self, trade_date: str) -> None:
         if trade_date != self.current_date:
             self.current_date = trade_date
             self.lbl_date.setText(f"复盘日：{trade_date}")
-            self.lbl_saved.setText("")
+            self.reset_form()
 
     def payload(self) -> dict:
         return {

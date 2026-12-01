@@ -1,19 +1,23 @@
 """导出：决策记录 / 交易记录 / 每日复盘 / 整局训练报告
 
 统一使用 UTF-8 with BOM（utf-8-sig），Excel 双击直接不乱码。
+决策导出会带出当天的复盘内容（走势/机会/性质/关注/打分）。
 """
 from __future__ import annotations
 
 import csv
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
+from . import config
 from .db import Database
 
 DECISION_HEADER = [
     "日期", "方向", "市场趋势", "技术面", "基本面", "适合入场", "风险", "预期周期",
-    "买入理由", "卖出理由", "止损价", "止盈价", "按计划执行", "备注", "快照", "创建时间",
+    "买入理由", "卖出理由", "止损价", "止盈价", "按计划执行", "备注", "当日复盘",
+    "快照", "创建时间",
 ]
 TRADE_HEADER = [
     "日期", "方向", "成交价", "数量", "成交额", "佣金", "印花税", "过户费",
@@ -45,9 +49,77 @@ def _write_csv(path: Path, header: list[str], rows: list[list]) -> int:
     return len(rows)
 
 
+def _dict_value(raw, key: str) -> str:
+    """从 json 字段里取一个键（复盘 q3/q4 存的是 {type: ...} / {watch: ...}）"""
+    if not raw:
+        return ""
+    try:
+        v = json.loads(raw)
+    except (TypeError, ValueError):
+        return str(raw)
+    if isinstance(v, dict):
+        return str(v.get(key) or "")
+    return _tags(raw)
+
+
+def format_review(r) -> str:
+    """把一条复盘压成一行可读文本"""
+    if r is None:
+        return ""
+    if r["skipped"]:
+        return "（跳过未复盘）"
+    parts: list[str] = []
+    if r["q1_trend"]:
+        parts.append(f"走势:{r['q1_trend']}")
+    if r["q2_opportunity"]:
+        parts.append(f"机会:{r['q2_opportunity']}")
+    q3 = _dict_value(r["q3_json"], "type")
+    if q3:
+        parts.append(f"性质:{q3}")
+    q4 = _dict_value(r["q4_json"], "watch")
+    if q4:
+        parts.append(f"关注:{q4}")
+    if r["q5_score"]:
+        parts.append(f"打分:{r['q5_score']}")
+    return "；".join(parts)
+
+
+def review_map(db: Database, session_id: int) -> dict[str, str]:
+    """{日期: 复盘文本}，同一天多次保存取最新一条"""
+    rows = db.query(
+        "SELECT * FROM reviews WHERE session_id=? ORDER BY trade_date, id", (session_id,))
+    out: dict[str, str] = {}
+    for r in rows:
+        txt = format_review(r)
+        if txt:
+            out[r["trade_date"]] = txt
+    return out
+
+
+def session_export_dir(db: Database, session_id: int,
+                       root: str | Path | None = None) -> Path:
+    """导出目录：{根目录}/{代码_名称}/{当日日期}/，按标的与当前交易日分文件夹"""
+    root = Path(root) if root else config.EXPORT_DIR
+    row = db.query_one("SELECT symbol, cursor_date FROM sessions WHERE id=?", (session_id,))
+    if row is None:
+        d = root / f"session{session_id}"
+    else:
+        name_row = db.query_one("SELECT name FROM instruments WHERE symbol=?",
+                                (row["symbol"],))
+        name = (name_row["name"] or "").strip() if name_row else ""
+        if name == row["symbol"]:
+            name = ""
+        folder = f"{row['symbol']}_{name}" if name else row["symbol"]
+        folder = re.sub(r'[\\/:*?"<>|]', "_", folder)
+        d = root / folder / (row["cursor_date"] or "未定日期")
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def export_decisions(db: Database, session_id: int, path: str | Path) -> int:
     rows = db.query(
         "SELECT * FROM decisions WHERE session_id=? ORDER BY trade_date, id", (session_id,))
+    reviews = review_map(db, session_id)
     data = []
     for r in rows:
         data.append([
@@ -57,19 +129,29 @@ def export_decisions(db: Database, session_id: int, path: str | Path) -> int:
             f"{r['stop_price']:.2f}" if r["stop_price"] else "",
             f"{r['take_price']:.2f}" if r["take_price"] else "",
             "是" if r["is_planned"] else ("否" if r["is_planned"] is not None else ""),
-            r["note"] or "", r["snapshot_json"] or "", r["created_at"] or "",
+            r["note"] or "", reviews.get(r["trade_date"], ""),
+            r["snapshot_json"] or "", r["created_at"] or "",
         ])
     return _write_csv(Path(path), DECISION_HEADER, data)
 
 
 def export_decisions_txt(db: Database, session_id: int, path: str | Path) -> int:
-    """把决策导出为可读的纯文本（UTF-8 BOM，记事本/vscode 直接看）"""
+    """把决策导出为可读的纯文本（UTF-8 BOM，记事本/vscode 直接看）
+
+    每条决策下方带出当天的复盘；文末另列完整复盘清单（含没有下单的日期）。
+    """
     row = db.query_one(
         "SELECT symbol, adjust, start_date, end_date, cursor_date FROM sessions WHERE id=?",
         (session_id,))
     symbol = row["symbol"] if row else f"session#{session_id}"
+    name_row = (db.query_one("SELECT name FROM instruments WHERE symbol=?", (row["symbol"],))
+                if row else None)
+    name = (name_row["name"] or "").strip() if name_row else ""
+    if name and name != symbol:
+        symbol = f"{symbol} {name}"
     decisions = db.query(
         "SELECT * FROM decisions WHERE session_id=? ORDER BY trade_date, id", (session_id,))
+    reviews = review_map(db, session_id)
 
     sep = "-" * 50
     out: list[str] = [
@@ -128,7 +210,19 @@ def export_decisions_txt(db: Database, session_id: int, path: str | Path) -> int
             if isinstance(s, dict) and s.get("order_price"):
                 out.append(f"  下单快照：{s.get('order_date', '')} "
                            f"价格 {s['order_price']:.2f}")
+        rv = reviews.get(r["trade_date"])
+        if rv:
+            out.append(f"  当日复盘：{rv}")
         out.append(sep)
+
+    # ---- 完整复盘清单（包含没有下单的日期）----
+    if reviews:
+        out.append("")
+        out.append("每日复盘汇总")
+        out.append("=" * 50)
+        for d in sorted(reviews):
+            out.append(f"{d}　{reviews[d]}")
+        out.append("=" * 50)
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,9 +283,11 @@ def export_session_report(db: Database, session_id: int, stats: dict,
 
     decisions = db.query(
         "SELECT * FROM decisions WHERE session_id=? ORDER BY trade_date, id", (session_id,))
+    rev_map = review_map(db, session_id)
     dec_rows = [[r["trade_date"], r["direction"] or "", r["trend"] or "", r["tech"] or "",
                  r["fundamental"] or "", r["entry_ok"] or "", r["risk"] or "",
-                 r["horizon"] or "", _tags(r["buy_tags"]), r["note"] or ""]
+                 r["horizon"] or "", _tags(r["buy_tags"]), r["note"] or "",
+                 rev_map.get(r["trade_date"], "")]
                 for r in decisions]
 
     fills = db.query(
@@ -208,8 +304,13 @@ def export_session_report(db: Database, session_id: int, stats: dict,
                  _tags(r["q3_json"]), _tags(r["q4_json"]), r["q5_score"]] for r in reviews]
 
     pf = stats.get("profit_factor", 0)
+    name_row = db.query_one("SELECT name FROM instruments WHERE symbol=?", (row["symbol"],))
+    stock_name = (name_row["name"] or "").strip() if name_row else ""
+    if stock_name == row["symbol"]:
+        stock_name = ""
+    display = f"{row['symbol']} {stock_name}".strip()
     lines = [
-        f"# 训练报告 · {row['symbol']}",
+        f"# 训练报告 · {display}",
         "",
         f"- 生成时间：{datetime.now():%Y-%m-%d %H:%M:%S}",
         f"- 会话编号：#{session_id}　名称：{row['name'] or ''}",
@@ -235,7 +336,7 @@ def export_session_report(db: Database, session_id: int, stats: dict,
         "## 2. 交易决策记录",
         "",
         _md_table(["日期", "方向", "趋势", "技术面", "基本面", "适合入场", "风险",
-                   "预期周期", "买入理由", "备注"], dec_rows),
+                   "预期周期", "买入理由", "备注", "当日复盘"], dec_rows),
         "",
         "## 3. 成交明细",
         "",
@@ -255,10 +356,15 @@ def export_session_report(db: Database, session_id: int, stats: dict,
 
 
 def export_all(db: Database, session_id: int, outdir: str | Path, stats: dict) -> list[Path]:
-    outdir = Path(outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
+    """全部导出到「{outdir}/{代码_名称}/{当日日期}/」子文件夹"""
+    outdir = session_export_dir(db, session_id, outdir)
     row = db.query_one("SELECT symbol, start_date FROM sessions WHERE id=?", (session_id,))
     tag = f"{row['symbol']}_{row['start_date']}_s{session_id}" if row else f"s{session_id}"
+    name_row = (db.query_one("SELECT name FROM instruments WHERE symbol=?", (row["symbol"],))
+                if row else None)
+    nm = (name_row["name"] or "").strip() if name_row else ""
+    if row and nm and nm != row["symbol"]:
+        tag = f"{row['symbol']}_{nm}_{row['start_date']}_s{session_id}"
 
     p_dec = outdir / f"{tag}_决策.csv"
     p_txt = outdir / f"{tag}_决策.txt"

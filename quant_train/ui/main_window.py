@@ -11,18 +11,19 @@ from .. import APP_TITLE, config
 from ..db import Database
 from ..domain import account
 from ..exporter import (export_all, export_decisions, export_decisions_txt,
-                        export_reviews, export_session_report, export_trades)
+                        export_reviews, export_session_report, export_trades,
+                        session_export_dir)
 from ..importer import import_csv, import_folder
 from ..service import TradingService
 from .chart import ChartPanel
-from .panels import ReviewPanel, StatsPanel, TablePanel
+from .panels import ReviewPanel, TablePanel
 from .records_dialog import RecordsDialog
 from .settings_dialog import SettingsDialog, ask_wait_seconds
 from .theme import DARK_QSS, dark_titlebar
 from .tradebar import TradeBar
 
-# 默认布局版本：改动默认面板尺寸时 +1，使旧的状态缓存失效一次
-LAYOUT_VERSION = 2
+# 默认布局版本：改动默认面板尺寸/面板集合时 +1，使旧的状态缓存失效一次
+LAYOUT_VERSION = 3
 
 
 # ------------------------------------------------------------------ 新建会话
@@ -66,7 +67,8 @@ class NewSessionDialog(QtWidgets.QDialog):
         self.cb_symbol = QtWidgets.QComboBox()
         self._symbols = svc.symbols()
         for s in self._symbols:
-            self.cb_symbol.addItem(f"{s['symbol']}　{s['n']} 根　{s['d0']} ~ {s['d1']}",
+            name = f" {s['name']}" if s.get("name") and s["name"] != s["symbol"] else ""
+            self.cb_symbol.addItem(f"{s['symbol']}{name}　{s['n']} 根　{s['d0']} ~ {s['d1']}",
                                    s["symbol"])
         lay.addRow("标的", self.cb_symbol)
 
@@ -223,23 +225,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.review_panel.btn_save.clicked.connect(self.on_save_review)
         self.review_panel.btn_export.clicked.connect(self.on_export_menu)
 
-        self.stats_panel = StatsPanel()
-
         self.positions_table = TablePanel(
             ["持仓", "数值"], [110, 120])
 
-        self.dock_stats = self._dock("训练统计", self.stats_panel, "dock_stats",
-                                     QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
         self.dock_pos = self._dock("持仓", self.positions_table, "dock_pos",
                                    QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
         self.dock_review = self._dock("每日复盘", self.review_panel, "dock_review",
                                       QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
 
-        # 左栏 250，底部只留每日复盘（高度刚好放下表单），其余全给 K 线图
-        self.resizeDocks([self.dock_stats, self.dock_pos], [250, 250],
-                         QtCore.Qt.Orientation.Horizontal)
-        self.resizeDocks([self.dock_stats, self.dock_pos], [250, 150],
-                         QtCore.Qt.Orientation.Vertical)
+        # 左栏只留持仓（250），底部只留每日复盘（高度刚好放下表单），其余全给 K 线图
+        self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
         self.resizeDocks([self.dock_review], [122], QtCore.Qt.Orientation.Vertical)
         self.setMinimumSize(1024, 600)
 
@@ -291,13 +286,14 @@ class MainWindow(QtWidgets.QMainWindow):
         m_export.addAction(act("本次训练报告（Markdown）…", lambda: self.on_export("report")))
         m_export.addSeparator()
         m_export.addAction(act("全部导出到文件夹…", lambda: self.on_export("all")))
+        m_export.addAction(act("一键归档到「标的/日期」目录", self.on_archive))
         m_file.addAction(act("打开数据目录", lambda: QtGui.QDesktopServices.openUrl(
             QtCore.QUrl.fromLocalFile(str(config.DATA_DIR)))))
         m_file.addSeparator()
         m_file.addAction(act("退出", self.close))
 
         m_view = self.menuBar().addMenu("视图")
-        for d in (self.dock_stats, self.dock_pos, self.dock_review):
+        for d in (self.dock_pos, self.dock_review):
             m_view.addAction(d.toggleViewAction())
         m_view.addSeparator()
         m_view.addAction(act("交易记录…", lambda: self.open_records("trades")))
@@ -361,7 +357,6 @@ class MainWindow(QtWidgets.QMainWindow):
         st = self.svc.state()
         stats = self.svc.stats()
         self.trade_bar.update_state(st, stats)
-        self.stats_panel.update_stats(stats)
         self._refresh_positions(st)
         self._refresh_trades()
         self._refresh_reviews()
@@ -388,13 +383,14 @@ class MainWindow(QtWidgets.QMainWindow):
                                  qty=st.qty, cost=st.avg_cost)
         self.review_panel.set_date(st.cursor_date)
         chg = ((st.bar.close / st.bar.preclose - 1) * 100) if st.bar.preclose else 0.0
+        title_name = f" {st.name}" if st.name else ""
         self.setWindowTitle(
-            f"{st.symbol}　{st.cursor_date}　{st.bar.close:.2f}　{chg:+.2f}%　"
+            f"{st.symbol}{title_name}　{st.cursor_date}　{st.bar.close:.2f}　{chg:+.2f}%　"
             f"第 {st.progress[0]}/{st.progress[1]} 天　|　{APP_TITLE}")
         computed, actual, same = account.reconcile(self.db, st.session_id)
         flag = "对账正常" if same else f"⚠ 对账异常 {computed:.2f} vs {actual:.2f}"
         self.status_label.setText(
-            f"{st.symbol} · {st.cursor_date} · 权益 ¥{st.equity:,.2f} · "
+            f"{st.symbol}{title_name} · {st.cursor_date} · 权益 ¥{st.equity:,.2f} · "
             f"收益率 {st.return_pct:+.2f}% · {flag}"
             + ("　【已到区间末尾】" if st.at_end else ""))
 
@@ -463,8 +459,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if st is None:
             self.positions_table.set_rows([])
             return
+        sym_text = f"{st.symbol} {st.name}".strip() if st.name else st.symbol
         rows = [
-            ["标的", st.symbol],
+            ["标的", sym_text],
             ["持仓数量", f"{st.qty:,}"],
             ["可卖数量", f"{st.available_qty:,}"],
             ["T+1 冻结", f"{st.frozen_qty:,}"],
@@ -552,7 +549,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.refresh_all(rebuild_chart=True)
             st = self.svc.state()
             self.status_label.setText(
-                f"已创建训练 #{sid}　{st.symbol}　起点 {st.cursor_date}　"
+                f"已创建训练 #{sid}　{st.symbol} {st.name}　起点 {st.cursor_date}　"
                 f"起始K线 {st.warmup} 根　可用 {st.progress[1]} 天")
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "创建失败", str(exc))
@@ -692,13 +689,32 @@ class MainWindow(QtWidgets.QMainWindow):
             actions[a] = kind
         menu.addSeparator()
         a_all = menu.addAction("全部导出到文件夹…")
+        a_archive = menu.addAction("一键归档到「标的/日期」目录（不弹窗）")
         chosen = menu.exec(QtGui.QCursor.pos())
         if chosen is None:
             return
         if chosen is a_all:
             self.on_export("all")
+        elif chosen is a_archive:
+            self.on_archive()
         elif chosen in actions:
             self.on_export(actions[chosen])
+
+    def on_archive(self) -> None:
+        """直接归档到 data/export/{代码_名称}/{当日日期}/，不弹对话框"""
+        st = self.svc.state()
+        if st is None:
+            QtWidgets.QMessageBox.information(self, "没有训练", "请先新建一局训练。")
+            return
+        target = session_export_dir(self.db, st.session_id)
+        try:
+            files = export_all(self.db, st.session_id, target.parent, self.svc.stats())
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "归档失败", str(exc))
+            return
+        msg = f"已归档 {len(files)} 个文件到 {target}"
+        self.status_label.setText(msg)
+        self.trade_bar.set_hint(msg, True)
 
     def on_export(self, kind: str) -> None:
         st = self.svc.state()
@@ -706,11 +722,14 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(self, "没有训练", "请先新建一局训练。")
             return
         sid = st.session_id
-        tag = f"{st.symbol}_{st.cursor_date}_s{sid}"
+        # 默认目录：data/export/{代码_名称}/{当日日期}/
+        export_dir = session_export_dir(self.db, sid)
+        name_part = f"_{st.name}" if st.name else ""
+        tag = f"{st.symbol}{name_part}_{st.cursor_date}_s{sid}"
 
         if kind == "all":
             folder = QtWidgets.QFileDialog.getExistingDirectory(
-                self, "选择导出文件夹", str(config.DATA_DIR))
+                self, "选择导出文件夹", str(export_dir))
             if not folder:
                 return
             try:
@@ -720,7 +739,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             self.status_label.setText(f"已导出 {len(files)} 个文件到 {folder}")
             QtWidgets.QMessageBox.information(
-                self, "导出完成", "已生成：\n" + "\n".join(str(p) for p in files))
+                self, "导出完成",
+                f"已按「标的 / 日期」建目录：\n{folder}\n\n已生成：\n"
+                + "\n".join(str(p) for p in files))
             return
 
         spec = {
@@ -735,7 +756,7 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         title, default, flt, fn = spec[kind]
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, f"导出{title}", str(config.DATA_DIR / default), flt)
+            self, f"导出{title}", str(export_dir / default), flt)
         if not path:
             return
         try:
@@ -868,10 +889,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _apply_default_sizes(self) -> None:
         """默认布局尺寸：左栏 250，底部复盘区 88，其余空间给 K 线"""
-        self.resizeDocks([self.dock_stats, self.dock_pos], [250, 250],
-                         QtCore.Qt.Orientation.Horizontal)
-        self.resizeDocks([self.dock_stats, self.dock_pos], [250, 150],
-                         QtCore.Qt.Orientation.Vertical)
+        self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
         bottom = [self.dock_review] if self.dock_review.isVisible() else []
         if bottom:
             self.resizeDocks(bottom[:1], [88], QtCore.Qt.Orientation.Vertical)
@@ -921,17 +939,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_label.setText(f"已载入布局「{name}」")
 
     def on_reset_layout(self) -> None:
-        for d in (self.dock_stats, self.dock_pos):
+        for d in (self.dock_pos,):
             d.setFloating(False)
             self.addDockWidget(QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, d)
         for d in (self.dock_review,):
             d.setFloating(False)
             self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, d)
             d.show()
-        self.resizeDocks([self.dock_stats, self.dock_pos], [250, 250],
-                         QtCore.Qt.Orientation.Horizontal)
-        self.resizeDocks([self.dock_stats, self.dock_pos], [250, 150],
-                         QtCore.Qt.Orientation.Vertical)
+        self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
         self.resizeDocks([self.dock_review], [122], QtCore.Qt.Orientation.Vertical)
         self.status_label.setText("已恢复默认布局")
 

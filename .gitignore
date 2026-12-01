@@ -14,10 +14,18 @@ data/csv/
 data/export/
 data/layouts/
 data/*.json
+data/*.txt
 
 # 临时分析产物与截图
 _analysis/
 *.png.tmp
+
+# 下载包（服务器上下载的行情不入库，仅保留脚本）
+stock_downloader/out/
+stock_downloader/out_sh/
+stock_downloader/test_out/
+stock_downloader.zip
+/out/
 
 # 参考素材（原软件安装包与截图，版权归原作者，不入库）
 参考软件/

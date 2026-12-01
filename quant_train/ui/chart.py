@@ -114,7 +114,8 @@ class KLineChart(QtWidgets.QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        pg.setConfigOptions(antialias=False, background=BG, foreground="#848e9c")
+        # antialias=True：MA / MACD 折线平滑，不再有硬边锯齿（原软件观感）
+        pg.setConfigOptions(antialias=True, background=BG, foreground="#848e9c")
         self.bars: list[Bar] = []
         self.markers: list[dict] = []
         self.cost_line: float | None = None
@@ -123,6 +124,7 @@ class KLineChart(QtWidgets.QWidget):
         self.ma_periods = (5, 10, 20)
         self.show_boll = False
         self.sub_mode = "MACD"
+        self._sub_cache: dict[str, tuple] = {}
 
         self._build_ui()
 
@@ -156,6 +158,8 @@ class KLineChart(QtWidgets.QWidget):
             p.hideAxis("bottom")
             p.setMouseEnabled(x=True, y=False)
             p.setMenuEnabled(False)
+            p.setDownsampling(auto=True, mode="peak")
+            p.setClipToView(True)
             p.getViewBox().setBorder(pg.mkPen((40, 46, 56)))
             for side in ("left", "bottom"):
                 axis = p.getAxis(side)
@@ -207,10 +211,25 @@ class KLineChart(QtWidgets.QWidget):
             self.p_main.addItem(it)
             it.setVisible(False)
 
-        self.macd_hist = pg.BarGraphItem(x=[], height=[], width=0.6, brush="#f6465d")
+        self.macd_hist = pg.BarGraphItem(x=[], height=[], width=0.55, brush="#f6465d")
         self.p_sub.addItem(self.macd_hist)
-        self.macd_dif = self.p_sub.plot([], [], pen=pg.mkPen("#f0b90b", width=1), name="DIF")
-        self.macd_dea = self.p_sub.plot([], [], pen=pg.mkPen("#38bdf8", width=1), name="DEA")
+        # MACD 零轴：细虚线，区分红绿柱
+        self.macd_zero = pg.InfiniteLine(
+            angle=0, pen=pg.mkPen((104, 116, 132, 170), width=1,
+                                   style=QtCore.Qt.PenStyle.DashLine))
+        self.macd_zero.setZValue(-5)
+        self.p_sub.addItem(self.macd_zero, ignoreBounds=True)
+        self.macd_dif = self.p_sub.plot([], [], pen=pg.mkPen("#f0b90b", width=1.6),
+                                        name="DIF", antialias=True)
+        self.macd_dea = self.p_sub.plot([], [], pen=pg.mkPen("#38bdf8", width=1.6),
+                                        name="DEA", antialias=True)
+        # 副图图例：MACD(12,26,9) DIF/DEA/MACD 数值（跟随十字光标）
+        self.sub_legend = pg.TextItem("", color="#c7d0dc", anchor=(0, 0),
+                                      fill=pg.mkBrush(11, 14, 17, 175),
+                                      border=pg.mkPen((60, 70, 85, 120)))
+        self.sub_legend.setFont(QtGui.QFont("Consolas", 8))
+        self.sub_legend.setZValue(60)
+        self.p_sub.addItem(self.sub_legend, ignoreBounds=True)
 
         self.vline = pg.InfiniteLine(angle=90, pen=pg.mkPen((120, 130, 145, 120),
                                                             style=QtCore.Qt.PenStyle.DashLine))
@@ -221,6 +240,9 @@ class KLineChart(QtWidgets.QWidget):
         self.vline.setVisible(False)
         self.hline.setVisible(False)
         self.gw.scene().sigMouseMoved.connect(self._on_mouse)
+        # 副图缩放时图例始终贴左上角
+        self.p_sub.getViewBox().sigRangeChanged.connect(
+            lambda *_a: self._place_sub_legend())
 
     # ------------------------------------------------------------ 竖网格
     def _update_vgrid(self, plot) -> None:
@@ -269,6 +291,8 @@ class KLineChart(QtWidgets.QWidget):
         self.cost_line = cost
         n = len(bars)
         if n == 0:
+            self._sub_cache = {}
+            self.sub_legend.setText("")
             return
         o = np.array([b.open for b in bars])
         h = np.array([b.high for b in bars])
@@ -287,7 +311,7 @@ class KLineChart(QtWidgets.QWidget):
             line = ind.ma(c, period)
             item = self.p_main.plot(np.arange(n), line, name=f"MA{period}",
                                     pen=pg.mkPen(MA_COLORS.get(f"MA{period}", "#94a3b8"),
-                                                 width=1))
+                                                 width=1.3), antialias=True)
             self.ma_items[f"MA{period}"] = item
 
         for item in self.boll_items:
@@ -297,37 +321,47 @@ class KLineChart(QtWidgets.QWidget):
             lo, mid, hi = ind.boll(c, 20, 2)
             for arr, col in ((hi, "#c084fc"), (mid, "#f0b90b"), (lo, "#c084fc")):
                 self.boll_items.append(self.p_main.plot(np.arange(n), arr,
-                                                        pen=pg.mkPen(col, width=1)))
+                                                        pen=pg.mkPen(col, width=1.2),
+                                                        antialias=True))
 
-        # 副图
+        # 副图（缓存指标序列，供图例跟随光标取数，避免每帧重算）
+        self._sub_cache = {}
         if self.sub_mode == "MACD":
             dif, dea, hist = ind.macd(c)
+            self._sub_cache["MACD"] = (dif, dea, hist)
             colors = [UP if x >= 0 else DOWN for x in np.nan_to_num(hist)]
             self.p_sub.removeItem(self.macd_hist)
             self.macd_hist = pg.BarGraphItem(x=np.arange(n), height=np.nan_to_num(hist),
-                                             width=0.6, brushes=colors)
+                                             width=0.55, brushes=colors)
             self.p_sub.addItem(self.macd_hist)
             self.macd_dif.setData(np.arange(n), dif)
             self.macd_dea.setData(np.arange(n), dea)
             self.macd_dif.setVisible(True)
             self.macd_dea.setVisible(True)
+            self.macd_zero.setVisible(True)
         elif self.sub_mode == "KDJ":
             k, d, j = ind.kdj(h, l, c)
+            self._sub_cache["KDJ"] = (k, d, j)
             self.p_sub.removeItem(self.macd_hist)
             self.macd_dif.setData(np.arange(n), k)
             self.macd_dea.setData(np.arange(n), d)
             self.macd_dif.setVisible(True)
             self.macd_dea.setVisible(True)
+            self.macd_zero.setVisible(False)
         elif self.sub_mode == "RSI":
+            r = ind.rsi(c)
+            self._sub_cache["RSI"] = (r,)
             self.p_sub.removeItem(self.macd_hist)
-            self.macd_dif.setData(np.arange(n), ind.rsi(c))
+            self.macd_dif.setData(np.arange(n), r)
             self.macd_dea.setData(np.arange(n), np.full(n, 50.0))
             self.macd_dif.setVisible(True)
             self.macd_dea.setVisible(True)
+            self.macd_zero.setVisible(False)
         else:  # VOL
             self.p_sub.removeItem(self.macd_hist)
             self.macd_dif.setVisible(False)
             self.macd_dea.setVisible(False)
+            self.macd_zero.setVisible(False)
 
         # 买卖标注
         spots = []
@@ -385,6 +419,54 @@ class KLineChart(QtWidgets.QWidget):
         self._fit_labels()
         self._update_vgrid(self.p_main)
         self._update_vgrid(self.p_vol)
+        self._set_sub_legend(None)
+
+    # ------------------------------------------------------------ 副图图例
+    def _place_sub_legend(self) -> None:
+        """把副图图例贴在视窗左上角（不受缩放影响）"""
+        try:
+            (x0, _x1), (_y0, y1) = self.p_sub.getViewBox().viewRange()
+        except Exception:
+            return
+        self.sub_legend.setPos(x0, y1)
+
+    def _set_sub_legend(self, idx: int | None = None) -> None:
+        """副图图例文本：MACD(12,26,9) DIF/DEA/MACD 数值；idx=None 取最新一根"""
+        if not self.bars:
+            self.sub_legend.setText("")
+            return
+        i = len(self.bars) - 1 if idx is None else min(max(idx, 0), len(self.bars) - 1)
+        gray, yel, blu = "#848e9c", "#f0b90b", "#38bdf8"
+        try:
+            if self.sub_mode == "MACD" and "MACD" in self._sub_cache:
+                dif, dea, hist = self._sub_cache["MACD"]
+                v = float(np.nan_to_num(hist[i], nan=0.0))
+                col = UP if v >= 0 else DOWN
+                html = (f'<span style="color:{gray}">MACD(12,26,9)</span>　'
+                        f'<span style="color:{gray}">DIF</span> '
+                        f'<span style="color:{yel}">{dif[i]:+.3f}</span>　'
+                        f'<span style="color:{gray}">DEA</span> '
+                        f'<span style="color:{blu}">{dea[i]:+.3f}</span>　'
+                        f'<span style="color:{gray}">MACD</span> '
+                        f'<span style="color:{col}">{v:+.3f}</span>')
+            elif self.sub_mode == "KDJ" and "KDJ" in self._sub_cache:
+                k, d, j = self._sub_cache["KDJ"]
+                html = (f'<span style="color:{gray}">KDJ(9,3,3)</span>　'
+                        f'<span style="color:{yel}">K {k[i]:.2f}</span>　'
+                        f'<span style="color:{blu}">D {d[i]:.2f}</span>　'
+                        f'<span style="color:#c084fc">J {j[i]:.2f}</span>')
+            elif self.sub_mode == "RSI" and "RSI" in self._sub_cache:
+                (r,) = self._sub_cache["RSI"]
+                html = (f'<span style="color:{gray}">RSI(14)</span>　'
+                        f'<span style="color:{yel}">{r[i]:.2f}</span>')
+            else:
+                self.sub_legend.setText("")
+                return
+            self.sub_legend.setHtml(html)
+        except (IndexError, KeyError, TypeError, ValueError):
+            self.sub_legend.setText("")
+            return
+        self._place_sub_legend()
 
     def _marker_text(self, m: dict, is_buy: bool, price: float) -> pg.TextItem:
         """小字号标注框：开仓一行；平仓+盈亏两行（整块一个框）"""
@@ -473,6 +555,7 @@ class KLineChart(QtWidgets.QWidget):
         if not self.p_main.sceneBoundingRect().contains(pos):
             self.vline.setVisible(False)
             self.hline.setVisible(False)
+            self._set_sub_legend(None)
             return
         pt = vb.mapSceneToView(pos)
         i = int(round(pt.x()))
@@ -498,6 +581,7 @@ class KLineChart(QtWidgets.QWidget):
         if bar.tradestatus == 0:
             parts.append("停牌")
         self.info.setText("　".join(parts))
+        self._set_sub_legend(i)
 
 
 class ChartPanel(QtWidgets.QWidget):

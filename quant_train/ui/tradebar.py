@@ -126,6 +126,7 @@ class TradeBar(QtWidgets.QWidget):
         self._syncing = False
         self._user_set = False
         self._last_key = None
+        self._max_buy = 0
         self.spin_qty.valueChanged.connect(self._qty_changed)
         row.addWidget(self.spin_qty)
 
@@ -181,12 +182,16 @@ class TradeBar(QtWidgets.QWidget):
         self.btn_buy.setEnabled(True)
         self.btn_sell.setEnabled(st.available_qty > 0)
         self.btn_flat.setEnabled(st.available_qty > 0)
-        max_buy = int(st.cash / max(st.bar.close, 0.01) / 100) * 100
+        # 满仓可买量：service 已按当前资金 + 佣金/过户费/滑点精算
+        max_buy = int(getattr(st, "max_buy_qty", 0) or 0)
+        if max_buy <= 0:      # 兜底（老状态对象）：粗算，不含费用
+            max_buy = int(st.cash / max(st.bar.close, 0.01) / 100) * 100
         # 数量上限：能买多少 与 可卖多少 取大，两个方向都能用
         # 注意：改上限时可能被动改值，需要屏蔽"用户手动改过"的判定
         self._syncing = True
         self.spin_qty.setMaximum(max(0, max_buy, st.available_qty))
         self._syncing = False
+        self._max_buy = max_buy
         # 换股/换局时重置默认值：默认就是「仓位最大值」（满仓 或 全部持仓）
         key = (st.session_id, st.symbol)
         if key != self._last_key:
@@ -210,16 +215,28 @@ class TradeBar(QtWidgets.QWidget):
         self._syncing = False
 
     def _quick_qty(self, frac: float) -> None:
-        if not self.state:
+        """快捷仓位：满仓 = 现有可用资金扣完手续费能买的最大股数"""
+        st = self.state
+        if st is None:
             return
-        price = self.state.bar.close
+        price = st.bar.close
         if price <= 0:
             return
+        full = int(getattr(st, "max_buy_qty", 0) or self._max_buy or 0)
+        if full <= 0:                     # 兜底：不含费用粗算
+            full = int(st.cash / price // 100) * 100
+        qty = full if frac >= 1.0 else int(full * frac // 100) * 100
         self._syncing = True
-        self.spin_qty.setValue(
-            max(0, int(self.state.cash * frac / price / 100) * 100))
+        self.spin_qty.setValue(max(0, qty))
         self._syncing = False
         self._user_set = True
+        label = "满仓" if frac >= 1.0 else ("半仓" if frac >= 0.5 else "快速")
+        est = float(getattr(st, "est_price", 0) or price)
+        hold = st.available_qty
+        tail = f"；持仓 {hold:,} 股可卖" if hold > 0 else ""
+        self.set_hint(
+            f"{label}：可用 ¥{st.cash:,.2f} ÷ 成交价 {est:.2f} → 最多 {full:,} 股"
+            f"（已扣手续费）{tail}", True)
 
     def _emit(self, side: str) -> None:
         self.order_requested.emit(side, self.spin_qty.value())

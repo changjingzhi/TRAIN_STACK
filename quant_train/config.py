@@ -10,8 +10,9 @@ DATA_DIR = PROJECT_ROOT / "data"
 CSV_DIR = DATA_DIR / "csv"
 DB_PATH = DATA_DIR / "quant_train.db"
 LAYOUT_DIR = DATA_DIR / "layouts"
+EXPORT_DIR = DATA_DIR / "export"     # 导出根目录：{代码_名称}/{当日日期}/
 
-for _p in (DATA_DIR, CSV_DIR, LAYOUT_DIR):
+for _p in (DATA_DIR, CSV_DIR, LAYOUT_DIR, EXPORT_DIR):
     _p.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------- 交易默认参数

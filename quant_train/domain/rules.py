@@ -91,3 +91,24 @@ def check_lot(qty: int, side: str, holding: int = 0) -> str | None:
         if qty % LOT_SIZE != 0 and qty != holding:
             return "卖出零股只允许一次性清仓"
     return None
+
+
+def max_buyable_qty(cash: float, price: float, cfg: FeeConfig = FeeConfig(),
+                    slippage_bps: float = 0.0) -> int:
+    """按可用资金算出「满仓能买多少股」（整手，已扣佣金/过户费）
+
+    与 matcher 的校验口径一致：gross + 费用合计 <= cash
+    """
+    if cash <= 0 or price <= 0:
+        return 0
+    buy_price = price * (1 + (slippage_bps or 0.0) / 10000.0)
+    buy_price = round_price(buy_price)
+    # 先按比例费粗算一个上限，再向下逐手校验（最低佣金 5 元会卡住小资金）
+    ratio = cfg.commission_rate + cfg.transfer_fee_rate
+    qty = int(cash / (buy_price * (1 + ratio)) // LOT_SIZE) * LOT_SIZE
+    while qty > 0:
+        gross = round_money(buy_price * qty)
+        if gross + calc_fees("buy", gross, cfg).total <= cash + 1e-6:
+            return qty
+        qty -= LOT_SIZE
+    return 0

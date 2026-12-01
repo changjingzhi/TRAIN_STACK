@@ -11,11 +11,13 @@ import random
 from dataclasses import dataclass
 from datetime import datetime
 
-from .config import DEFAULT_FEE, DEFAULT_FILL_MODEL, FILL_MODEL_CLOSE, FeeConfig
+from .config import (DEFAULT_FEE, DEFAULT_FILL_MODEL, FILL_MODEL_CLOSE,
+                     FILL_MODEL_NEXT_OPEN, FeeConfig)
 from .db import Database
 from .domain import account
 from .domain.matcher import Bar, MatchResult, OrderRequest, match
-from .domain.rules import check_lot, round_money
+from .domain.rules import (check_lot, max_buyable_qty, price_limits, round_money,
+                           round_price)
 from .domain.signals import SignalResult, evaluate as evaluate_signal
 
 
@@ -47,6 +49,9 @@ class SessionState:
     progress: tuple[int, int]     # (当前第几天, 总天数)
     start_index: int = 0
     warmup: int = 60
+    name: str = ""                # 标的名称（如「平安银行」）
+    est_price: float = 0.0        # 撮合估计成交价（已考虑涨跌停钳价）
+    max_buy_qty: int = 0          # 当前可用资金满仓能买多少股（含手续费）
 
 
 class TradingService:
@@ -57,9 +62,22 @@ class TradingService:
     # ------------------------------------------------------------ 基础查询
     def symbols(self) -> list[dict]:
         rows = self.db.query(
-            """SELECT symbol, COUNT(*) AS n, MIN(date) AS d0, MAX(date) AS d1
-               FROM bars GROUP BY symbol ORDER BY symbol""")
+            """SELECT b.symbol AS symbol, COUNT(*) AS n, MIN(b.date) AS d0,
+                      MAX(b.date) AS d1, COALESCE(i.name, '') AS name
+               FROM bars b LEFT JOIN instruments i ON i.symbol = b.symbol
+               GROUP BY b.symbol ORDER BY b.symbol""")
         return [dict(r) for r in rows]
+
+    def symbol_name(self, symbol: str) -> str:
+        """标的名称：查 instruments；没有或等于代码时返回空串"""
+        row = self.db.query_one("SELECT name FROM instruments WHERE symbol=?", (symbol,))
+        name = (row["name"] or "").strip() if row else ""
+        return "" if name == symbol else name
+
+    def display_symbol(self, symbol: str) -> str:
+        """「代码 名称」形式的展示文本"""
+        name = self.symbol_name(symbol)
+        return f"{symbol} {name}".strip()
 
     def available_range(self, symbol: str, adjust: str = "qfq") -> tuple[str, str, int]:
         row = self.db.query_one(
@@ -208,6 +226,13 @@ class TradingService:
         end_idx = max((i for i, b in enumerate(bars) if b.date <= row["end_date"]),
                       default=len(bars) - 1)
         start_idx = int(row["start_index"] or 0)
+        cfg = self._fee_cfg(row)
+        # 满仓可买量按「撮合后的实际成交价」估算（跳空超涨跌停时会被钳价）
+        fill_model = row["fill_model"] or DEFAULT_FILL_MODEL
+        base_price = bar.open if fill_model == FILL_MODEL_NEXT_OPEN else bar.close
+        preclose = bar.preclose if bar.preclose and bar.preclose > 0 else bar.close
+        lim = price_limits(preclose, row["symbol"], bool(bar.is_st))
+        est_price = round_price(min(max(base_price, lim.down), lim.up))
         return SessionState(
             session_id=row["id"], symbol=row["symbol"], adjust=row["adjust"],
             dates=[b.date for b in bars], cursor_index=idx, cursor_date=bar.date, bar=bar,
@@ -221,6 +246,10 @@ class TradingService:
             progress=(idx - start_idx + 1, end_idx - start_idx + 1),
             start_index=start_idx,
             warmup=int(row["warmup"] or 60),
+            name=self.symbol_name(row["symbol"]),
+            est_price=est_price,
+            max_buy_qty=max_buyable_qty(cash, est_price, cfg,
+                                        float(row["slippage_bps"] or 0)),
         )
 
     def visible_bars(self) -> list[Bar]:
