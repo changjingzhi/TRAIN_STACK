@@ -58,25 +58,35 @@ def capture(hwnd: int, out: Path) -> tuple[int, int]:
     w, h = r.right - r.left, r.bottom - r.top
     if w <= 0 or h <= 0:
         return 0, 0
+    # 高 DPI（125%/150%）下 PrintWindow 按物理像素绘制：
+    # 位图若只按逻辑尺寸分配，就只会画出窗口左上角一小块，所以这里按 DPI 放大
+    scale = 1.0
+    try:
+        user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+        user32.GetDpiForWindow.restype = wintypes.UINT
+        scale = (user32.GetDpiForWindow(wintypes.HWND(hwnd)) or 96) / 96.0
+    except Exception:  # noqa: BLE001
+        pass
+    W, H = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
     hdc = user32.GetWindowDC(wintypes.HWND(hwnd))
     mdc = gdi32.CreateCompatibleDC(hdc)
-    bmp = gdi32.CreateCompatibleBitmap(hdc, w, h)
+    bmp = gdi32.CreateCompatibleBitmap(hdc, W, H)
     gdi32.SelectObject(mdc, bmp)
     user32.PrintWindow(wintypes.HWND(hwnd), mdc, 2)
     bi = BMPINFO()
     bi.bmiHeader.biSize = ctypes.sizeof(BMPHDR)
-    bi.bmiHeader.biWidth = w
-    bi.bmiHeader.biHeight = -h
+    bi.bmiHeader.biWidth = W
+    bi.bmiHeader.biHeight = -H
     bi.bmiHeader.biPlanes = 1
     bi.bmiHeader.biBitCount = 32
-    buf = ctypes.create_string_buffer(w * h * 4)
-    gdi32.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bi), 0)
-    img = QtGui.QImage(buf, w, h, QtGui.QImage.Format.Format_RGB32).copy()
+    buf = ctypes.create_string_buffer(W * H * 4)
+    gdi32.GetDIBits(mdc, bmp, 0, H, buf, ctypes.byref(bi), 0)
+    img = QtGui.QImage(buf, W, H, QtGui.QImage.Format.Format_RGB32).copy()
     img.save(str(out))
     gdi32.DeleteObject(bmp)
     gdi32.DeleteDC(mdc)
     user32.ReleaseDC(wintypes.HWND(hwnd), hdc)
-    return w, h
+    return W, H
 
 
 def main() -> int:
