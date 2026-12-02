@@ -90,8 +90,7 @@ win.chart_panel.grab().save(str(out))
 print("saved", out)
 out2 = ROOT / "_analysis" / "trade_bar.png"
 win.trade_bar.grab().save(str(out2))
-print("saved", out2, "下单数量默认 =", win.trade_bar.spin_qty.value(),
-      "上限 =", win.trade_bar.spin_qty.maximum())
+print("saved", out2, "满仓可买 =", win.trade_bar._max_buy, "股")
 
 labels = getattr(cp.chart, "_marker_labels", [])
 print("标注文本数:", len(labels))

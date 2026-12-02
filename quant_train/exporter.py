@@ -135,6 +135,57 @@ def export_decisions(db: Database, session_id: int, path: str | Path) -> int:
     return _write_csv(Path(path), DECISION_HEADER, data)
 
 
+def _decision_lines(r, rev_map: dict[str, str], sep: str) -> list[str]:
+    """单条决策的可读文本块（决策 TXT 与操作记录 TXT 共用）"""
+    side = {"buy": "买入", "sell": "卖出", "observe": "观察"}.get(r["direction"] or "", "—")
+    meta = [r["trend"] or "—"]
+    if r["tech"]:
+        meta.append(f"技术面 {r['tech']}")
+    if r["risk"]:
+        meta.append(f"风险 {r['risk']}")
+    if r["horizon"]:
+        meta.append(f"周期 {r['horizon']}")
+    meta.append("按计划" if r["is_planned"] else "计划外")
+    out = ["", f"{r['trade_date']}　{side}　" + " · ".join(meta)]
+
+    buy_tags = _tags(r["buy_tags"])
+    sell_tags = _tags(r["sell_tags"])
+    if buy_tags:
+        out.append(f"  买入依据：{buy_tags}")
+    if sell_tags:
+        out.append(f"  卖出依据：{sell_tags}")
+    stop = f"{r['stop_price']:.2f}" if r["stop_price"] else "—"
+    take = f"{r['take_price']:.2f}" if r["take_price"] else "—"
+    out.append(f"  止损 {stop}　止盈 {take}")
+    if r["note"]:
+        out.append(f"  备注：{r['note']}")
+
+    snap = r["snapshot_json"]
+    if snap:
+        try:
+            s = json.loads(snap)
+        except (TypeError, ValueError):
+            s = None
+        if isinstance(s, dict) and "dif" in s:
+            cross = {"golden": "金叉", "dead": "死叉"}.get(s.get("cross", ""), "")
+            cross_txt = ""
+            if cross:
+                days = s.get("cross_days")
+                cross_txt = f"　{cross}（{days} 根前）" if days else f"　{cross}（当日）"
+            zone = {"above": "零轴上方", "near": "零轴附近",
+                    "below": "零轴下方"}.get(s.get("zone", ""), "")
+            out.append(f"  MACD：DIF {s.get('dif', 0):+.4f}　DEA {s.get('dea', 0):+.4f}　"
+                       f"柱 {s.get('hist', 0):+.4f}　{zone}{cross_txt}")
+        if isinstance(s, dict) and s.get("order_price"):
+            out.append(f"  下单快照：{s.get('order_date', '')} "
+                       f"价格 {s['order_price']:.2f}")
+    rv = rev_map.get(r["trade_date"])
+    if rv:
+        out.append(f"  当日复盘：{rv}")
+    out.append(sep)
+    return out
+
+
 def export_decisions_txt(db: Database, session_id: int, path: str | Path) -> int:
     """把决策导出为可读的纯文本（UTF-8 BOM，记事本/vscode 直接看）
 
@@ -167,53 +218,7 @@ def export_decisions_txt(db: Database, session_id: int, path: str | Path) -> int
         out.append("（暂无决策记录）")
 
     for r in decisions:
-        side = {"buy": "买入", "sell": "卖出", "observe": "观察"}.get(r["direction"] or "", "—")
-        meta = [r["trend"] or "—"]
-        if r["tech"]:
-            meta.append(f"技术面 {r['tech']}")
-        if r["risk"]:
-            meta.append(f"风险 {r['risk']}")
-        if r["horizon"]:
-            meta.append(f"周期 {r['horizon']}")
-        meta.append("按计划" if r["is_planned"] else "计划外")
-        out.append("")
-        out.append(f"{r['trade_date']}　{side}　" + " · ".join(meta))
-
-        buy_tags = _tags(r["buy_tags"])
-        sell_tags = _tags(r["sell_tags"])
-        if buy_tags:
-            out.append(f"  买入依据：{buy_tags}")
-        if sell_tags:
-            out.append(f"  卖出依据：{sell_tags}")
-        stop = f"{r['stop_price']:.2f}" if r["stop_price"] else "—"
-        take = f"{r['take_price']:.2f}" if r["take_price"] else "—"
-        out.append(f"  止损 {stop}　止盈 {take}")
-        if r["note"]:
-            out.append(f"  备注：{r['note']}")
-
-        snap = r["snapshot_json"]
-        if snap:
-            try:
-                s = json.loads(snap)
-            except (TypeError, ValueError):
-                s = None
-            if isinstance(s, dict) and "dif" in s:
-                cross = {"golden": "金叉", "dead": "死叉"}.get(s.get("cross", ""), "")
-                cross_txt = ""
-                if cross:
-                    days = s.get("cross_days")
-                    cross_txt = f"　{cross}（{days} 根前）" if days else f"　{cross}（当日）"
-                zone = {"above": "零轴上方", "near": "零轴附近",
-                        "below": "零轴下方"}.get(s.get("zone", ""), "")
-                out.append(f"  MACD：DIF {s.get('dif', 0):+.4f}　DEA {s.get('dea', 0):+.4f}　"
-                           f"柱 {s.get('hist', 0):+.4f}　{zone}{cross_txt}")
-            if isinstance(s, dict) and s.get("order_price"):
-                out.append(f"  下单快照：{s.get('order_date', '')} "
-                           f"价格 {s['order_price']:.2f}")
-        rv = reviews.get(r["trade_date"])
-        if rv:
-            out.append(f"  当日复盘：{rv}")
-        out.append(sep)
+        out.extend(_decision_lines(r, reviews, sep))
 
     # ---- 完整复盘清单（包含没有下单的日期）----
     if reviews:
@@ -352,6 +357,85 @@ def export_session_report(db: Database, session_id: int, stats: dict,
         "`limit` = 限价挂单成交。",
     ]
     path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+def export_operations_txt(db: Database, session_id: int, stats: dict,
+                          path: str | Path) -> Path:
+    """一局训练的全部操作记录（概览 + 决策含复盘 + 成交 + 复盘汇总）
+
+    日常只需要这一个导出：决策日志和复盘内容都在里面。
+    """
+    row = db.query_one("SELECT * FROM sessions WHERE id=?", (session_id,))
+    if row is None:
+        raise ValueError(f"会话 {session_id} 不存在")
+    name_row = db.query_one("SELECT name FROM instruments WHERE symbol=?", (row["symbol"],))
+    stock_name = (name_row["name"] or "").strip() if name_row else ""
+    if stock_name == row["symbol"]:
+        stock_name = ""
+    display = f"{row['symbol']} {stock_name}".strip()
+
+    decisions = db.query(
+        "SELECT * FROM decisions WHERE session_id=? ORDER BY trade_date, id", (session_id,))
+    fills = db.query(
+        """SELECT f.*, o.order_type FROM fills f LEFT JOIN orders o ON o.id=f.order_id
+           WHERE f.session_id=? ORDER BY f.trade_date, f.id""", (session_id,))
+    rev_map = review_map(db, session_id)
+
+    big = "=" * 60
+    sub = "-" * 60
+    pf = stats.get("profit_factor", 0)
+    out: list[str] = [
+        f"交易训练操作记录 · {display}",
+        f"导出时间：{datetime.now():%Y-%m-%d %H:%M:%S}",
+        f"会话编号：#{session_id}　名称：{row['name'] or ''}",
+        f"训练区间：{row['start_date']} ~ {row['end_date']}　当前日期：{row['cursor_date']}",
+        f"复权：{row['adjust']}　成交模型：{row['fill_model']}　"
+        f"初始资金：{row['initial_cash']:,.2f}",
+        "",
+        "【业绩概览】",
+        f"总资产 {stats.get('equity', 0):,.2f}　收益率 {stats.get('return_pct', 0):+.2f}%　"
+        f"胜率 {stats.get('win_rate', 0):.1f}%"
+        f"（{stats.get('wins', 0)}胜 / {stats.get('losses', 0)}负）",
+        f"完成交易 {stats.get('trades', 0)} 笔　"
+        f"盈亏比 {'∞' if pf == float('inf') else f'{pf:.2f}'}　"
+        f"已实现盈亏 {stats.get('realized', 0):+,.2f}　"
+        f"最大回撤 {stats.get('max_drawdown', 0):.2f}%",
+        big,
+        "",
+        "一、交易决策（含当日复盘）",
+        sub,
+    ]
+    if not decisions:
+        out.append("（暂无决策记录）")
+    for r in decisions:
+        out.extend(_decision_lines(r, rev_map, sub))
+
+    out += ["", big, "", "二、成交明细", sub,
+            "日期 | 方向 | 成交价 | 数量 | 成交额 | 费用 | 类型"]
+    for f in fills:
+        fee = (f["commission"] or 0) + (f["stamp_tax"] or 0) + (f["transfer_fee"] or 0)
+        out.append(f"{f['trade_date']} | {'买入' if f['side'] == 'buy' else '卖出'} | "
+                   f"{f['price']:.2f} | {f['qty']:,} | {f['gross']:,.2f} | {fee:,.2f} | "
+                   f"{'限价' if f['order_type'] == 'limit' else '市价'}")
+    if not fills:
+        out.append("（暂无成交）")
+
+    out += ["", big, "", "三、每日复盘", sub]
+    if rev_map:
+        for d in sorted(rev_map):
+            out.append(f"{d}　{rev_map[d]}")
+    else:
+        out.append("（暂无复盘）")
+
+    out += ["", big, "",
+            "说明：决策在每次下单时自动记录；复盘在底部「每日复盘」保存，"
+            "进入新交易日后表单会自动归位为「没有机会 / 无操作」。"]
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        f.write("\r\n".join(out) + "\r\n")
     return path
 
 

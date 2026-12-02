@@ -10,9 +10,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .. import APP_TITLE, config
 from ..db import Database
 from ..domain import account
-from ..exporter import (export_all, export_decisions, export_decisions_txt,
-                        export_reviews, export_session_report, export_trades,
-                        session_export_dir)
+from ..exporter import export_operations_txt, session_export_dir
 from ..importer import import_csv, import_folder
 from ..service import TradingService
 from .chart import ChartPanel
@@ -42,27 +40,29 @@ class NewSessionDialog(QtWidgets.QDialog):
         lay.setSpacing(8)
 
         self.cb_mode = QtWidgets.QComboBox()
-        self.cb_mode.addItem("随机训练（随机标的 + 随机起点）", "random")
         self.cb_mode.addItem("指定标的（自选代码与日期）", "manual")
-        if force_random:
-            self.cb_mode.setCurrentIndex(0)
-        lay.addRow("训练模式", self.cb_mode)
+        self.cb_mode.addItem("随机训练（随机标的 + 随机起点）", "random")
+        # 「随机训练」按钮进来时直接用随机模式、不显示模式选择；「新建训练」默认指定标的
+        self.cb_mode.setCurrentIndex(1 if force_random else 0)
+        if not force_random:
+            lay.addRow("训练模式", self.cb_mode)
 
         self.cb_warmup = QtWidgets.QComboBox()
         for label, days in self.WARMUP_CHOICES:
             self.cb_warmup.addItem(label, days)
         self.cb_warmup.setCurrentIndex(1)   # 默认 2 个月
         lay.addRow("起始K线数", self.cb_warmup)
-        hint = QtWidgets.QLabel("随机模式下：起点之前只显示这么多根历史，之后的行情逐步推进")
+        hint = QtWidgets.QLabel("起点之前只显示这么多根历史，之后的行情逐步推进")
         hint.setObjectName("dim")
         hint.setWordWrap(True)
         lay.addRow("", hint)
 
-        self.sp_days = QtWidgets.QSpinBox()
-        self.sp_days.setRange(10, 2000)
-        self.sp_days.setValue(60)
-        self.sp_days.setSuffix(" 个交易日")
-        lay.addRow("随机训练长度", self.sp_days)
+        # 随机训练长度：2 ~ 12 个月（每月按 21 个交易日折算）
+        self.cb_months = QtWidgets.QComboBox()
+        for m in range(2, 13):
+            self.cb_months.addItem(f"{m} 个月（约 {m * 21} 个交易日）", m)
+        self.cb_months.setCurrentIndex(1)   # 默认 3 个月
+        lay.addRow("随机训练长度", self.cb_months)
 
         self.cb_symbol = QtWidgets.QComboBox()
         self._symbols = svc.symbols()
@@ -119,12 +119,9 @@ class NewSessionDialog(QtWidgets.QDialog):
 
     def _sync_mode(self) -> None:
         random_mode = self.cb_mode.currentData() == "random"
-        for w in (self.sp_days, self.cb_warmup):
-            w.setEnabled(True)
-        self.cb_symbol.setEnabled(not random_mode)
-        self.ed_start.setEnabled(not random_mode)
-        self.ed_end.setEnabled(not random_mode)
-        self.sp_days.setEnabled(random_mode)
+        for w in (self.cb_symbol, self.ed_start, self.ed_end):
+            w.setEnabled(not random_mode)
+        self.cb_months.setEnabled(random_mode)
 
     def _sync_range(self) -> None:
         i = self.cb_symbol.currentIndex()
@@ -136,7 +133,7 @@ class NewSessionDialog(QtWidgets.QDialog):
         return {
             "mode": self.cb_mode.currentData(),
             "warmup": int(self.cb_warmup.currentData()),
-            "min_days": int(self.sp_days.value()),
+            "min_days": int(self.cb_months.currentData()) * 21,
             "symbol": self.cb_symbol.currentData(),
             "start_date": self.ed_start.text().strip() or None,
             "end_date": self.ed_end.text().strip() or None,
@@ -223,7 +220,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_docks(self) -> None:
         self.review_panel = ReviewPanel()
         self.review_panel.btn_save.clicked.connect(self.on_save_review)
-        self.review_panel.btn_export.clicked.connect(self.on_export_menu)
+        self.review_panel.btn_export.clicked.connect(self.on_export_txt)
 
         self.positions_table = TablePanel(
             ["持仓", "数值"], [110, 120])
@@ -266,7 +263,7 @@ class MainWindow(QtWidgets.QMainWindow):
         bar.addAction(act("刷新", lambda: self.refresh_all(rebuild_chart=True)))
 
         bar.addSeparator()
-        bar.addAction(act("导出", self.on_export_menu))
+        bar.addAction(act("导出", self.on_export_txt))
         bar.addAction(act("保存布局", self.on_save_layout))
         bar.addAction(act("载入布局", self.on_load_layout))
         bar.addAction(act("恢复默认布局", self.on_reset_layout))
@@ -278,15 +275,9 @@ class MainWindow(QtWidgets.QMainWindow):
         m_file.addAction(act("导入 CSV…", self.on_import))
         m_file.addAction(act("批量导入目录…", self.on_import_folder))
         m_file.addSeparator()
-        m_export = m_file.addMenu("导出")
-        m_export.addAction(act("决策记录（TXT）…", lambda: self.on_export("decisions_txt")))
-        m_export.addAction(act("决策记录（CSV）…", lambda: self.on_export("decisions")))
-        m_export.addAction(act("交易记录（CSV）…", lambda: self.on_export("trades")))
-        m_export.addAction(act("每日复盘（CSV）…", lambda: self.on_export("reviews")))
-        m_export.addAction(act("本次训练报告（Markdown）…", lambda: self.on_export("report")))
-        m_export.addSeparator()
-        m_export.addAction(act("全部导出到文件夹…", lambda: self.on_export("all")))
-        m_export.addAction(act("一键归档到「标的/日期」目录", self.on_archive))
+        m_file.addAction(act("导出操作记录（TXT）", self.on_export_txt))
+        m_file.addAction(act("打开导出目录", lambda: QtGui.QDesktopServices.openUrl(
+            QtCore.QUrl.fromLocalFile(str(config.EXPORT_DIR)))))
         m_file.addAction(act("打开数据目录", lambda: QtGui.QDesktopServices.openUrl(
             QtCore.QUrl.fromLocalFile(str(config.DATA_DIR)))))
         m_file.addSeparator()
@@ -591,6 +582,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.trade_bar.set_hint(
                 f"{'买入' if side == 'buy' else '卖出'}成交 {result.qty:,} 股 "
                 f"@ {result.price:.2f}　费用 {result.fees.total:,.2f}", True)
+            # 复盘表单跟着操作走（买入 → 有-已做 / 计划内执行）
+            self.review_panel.on_trade(side)
         else:
             self.trade_bar.set_hint(f"未成交：{result.reason}", False)
         self.refresh_all(rebuild_chart=True)
@@ -670,107 +663,28 @@ class MainWindow(QtWidgets.QMainWindow):
         return dlg
 
     # ------------------------------------------------------------ 导出
-    def on_export_menu(self) -> None:
-        st = self.svc.state()
-        if st is None:
-            QtWidgets.QMessageBox.information(self, "没有训练", "请先新建一局训练。")
-            return
-        menu = QtWidgets.QMenu(self)
-        items = [
-            ("决策记录（TXT，可直接看）…", "decisions_txt"),
-            ("决策记录（CSV，可进 Excel）…", "decisions"),
-            ("交易记录（CSV）…", "trades"),
-            ("每日复盘（CSV）…", "reviews"),
-            ("本次训练报告（Markdown）…", "report"),
-        ]
-        actions = {}
-        for text, kind in items:
-            a = menu.addAction(text)
-            actions[a] = kind
-        menu.addSeparator()
-        a_all = menu.addAction("全部导出到文件夹…")
-        a_archive = menu.addAction("一键归档到「标的/日期」目录（不弹窗）")
-        chosen = menu.exec(QtGui.QCursor.pos())
-        if chosen is None:
-            return
-        if chosen is a_all:
-            self.on_export("all")
-        elif chosen is a_archive:
-            self.on_archive()
-        elif chosen in actions:
-            self.on_export(actions[chosen])
+    def on_export_txt(self) -> None:
+        """唯一的导出入口：一局训练的操作记录 TXT（决策 + 成交 + 复盘）
 
-    def on_archive(self) -> None:
-        """直接归档到 data/export/{代码_名称}/{当日日期}/，不弹对话框"""
+        直接写入 data/export/{代码_名称}/{当日日期}/，不弹对话框；导出后打开所在目录。
+        """
         st = self.svc.state()
         if st is None:
             QtWidgets.QMessageBox.information(self, "没有训练", "请先新建一局训练。")
             return
         target = session_export_dir(self.db, st.session_id)
-        try:
-            files = export_all(self.db, st.session_id, target.parent, self.svc.stats())
-        except Exception as exc:
-            QtWidgets.QMessageBox.warning(self, "归档失败", str(exc))
-            return
-        msg = f"已归档 {len(files)} 个文件到 {target}"
-        self.status_label.setText(msg)
-        self.trade_bar.set_hint(msg, True)
-
-    def on_export(self, kind: str) -> None:
-        st = self.svc.state()
-        if st is None:
-            QtWidgets.QMessageBox.information(self, "没有训练", "请先新建一局训练。")
-            return
-        sid = st.session_id
-        # 默认目录：data/export/{代码_名称}/{当日日期}/
-        export_dir = session_export_dir(self.db, sid)
         name_part = f"_{st.name}" if st.name else ""
-        tag = f"{st.symbol}{name_part}_{st.cursor_date}_s{sid}"
-
-        if kind == "all":
-            folder = QtWidgets.QFileDialog.getExistingDirectory(
-                self, "选择导出文件夹", str(export_dir))
-            if not folder:
-                return
-            try:
-                files = export_all(self.db, sid, folder, self.svc.stats())
-            except Exception as exc:
-                QtWidgets.QMessageBox.warning(self, "导出失败", str(exc))
-                return
-            self.status_label.setText(f"已导出 {len(files)} 个文件到 {folder}")
-            QtWidgets.QMessageBox.information(
-                self, "导出完成",
-                f"已按「标的 / 日期」建目录：\n{folder}\n\n已生成：\n"
-                + "\n".join(str(p) for p in files))
-            return
-
-        spec = {
-            "decisions_txt": ("决策记录 TXT", f"{tag}_决策.txt", "文本文件 (*.txt)",
-                              export_decisions_txt),
-            "decisions": ("决策记录", f"{tag}_决策.csv", "CSV 文件 (*.csv)", export_decisions),
-            "trades": ("交易记录", f"{tag}_成交.csv", "CSV 文件 (*.csv)", export_trades),
-            "reviews": ("每日复盘", f"{tag}_复盘.csv", "CSV 文件 (*.csv)", export_reviews),
-            "report": ("训练报告", f"{tag}_报告.md", "Markdown 文件 (*.md)", None),
-        }
-        if kind not in spec:
-            return
-        title, default, flt, fn = spec[kind]
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, f"导出{title}", str(export_dir / default), flt)
-        if not path:
-            return
+        path = target / (f"{st.symbol}{name_part}_{st.cursor_date}"
+                         f"_s{st.session_id}_操作记录.txt")
         try:
-            if kind == "report":
-                p = export_session_report(self.db, sid, self.svc.stats(), path)
-                msg = f"已导出训练报告：{p}"
-            else:
-                n = fn(self.db, sid, path)
-                msg = f"已导出 {n} 条{title}：{path}"
+            p = export_operations_txt(self.db, st.session_id, self.svc.stats(), path)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "导出失败", str(exc))
             return
+        msg = f"已导出操作记录：{p}"
         self.status_label.setText(msg)
         self.trade_bar.set_hint(msg, True)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(target)))
 
     def on_save_review(self) -> None:
         st = self.svc.state()

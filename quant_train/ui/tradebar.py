@@ -63,6 +63,12 @@ class TradeBar(QtWidgets.QWidget):
         self._at_end = False
         self._countdown: int | None = None
         self._ready_text: str | None = None
+        self._max_buy = 0
+        self._base_hint = ""
+        self._hint_timer = QtCore.QTimer(self)
+        self._hint_timer.setSingleShot(True)
+        self._hint_timer.setInterval(4000)
+        self._hint_timer.timeout.connect(self._restore_hint)
         self.setObjectName("tradebar")
         self.setAutoFillBackground(True)
         self.setStyleSheet(
@@ -102,39 +108,24 @@ class TradeBar(QtWidgets.QWidget):
         self.btn_buy = QtWidgets.QPushButton("买入")
         self.btn_sell = QtWidgets.QPushButton("卖出")
         self.btn_flat = QtWidgets.QPushButton("平仓")
+        self.btn_half = QtWidgets.QPushButton("半仓")
         self.btn_buy.setObjectName("buy")
         self.btn_sell.setObjectName("sell")
         self.btn_flat.setObjectName("flat")
-        for b in (self.btn_buy, self.btn_sell, self.btn_flat):
+        for b in (self.btn_buy, self.btn_sell, self.btn_flat, self.btn_half):
             b.setFixedSize(64, 28)
-        self.btn_buy.clicked.connect(lambda: self._emit("buy"))
-        self.btn_sell.clicked.connect(lambda: self._emit("sell"))
+        self.btn_buy.setToolTip("按当前可用资金全仓买入（尾数不足一手舍弃）")
+        self.btn_half.setToolTip("买入全仓一半的数量")
+        self.btn_sell.setToolTip("卖出全部可卖数量（T+1 冻结部分不可卖）")
+        self.btn_flat.setToolTip("清掉全部可卖持仓")
+        self.btn_buy.clicked.connect(self._buy_full)
+        self.btn_half.clicked.connect(self._buy_half)
+        self.btn_sell.clicked.connect(self._sell_all)
         self.btn_flat.clicked.connect(self._flat)
         row.addWidget(self.btn_buy)
         row.addWidget(self.btn_sell)
         row.addWidget(self.btn_flat)
-
-        self.spin_qty = QtWidgets.QSpinBox()
-        self.spin_qty.setRange(0, 100_000_000)
-        self.spin_qty.setSingleStep(100)
-        self.spin_qty.setValue(1000)
-        self.spin_qty.setButtonSymbols(QtWidgets.QAbstractSpinBox.ButtonSymbols.NoButtons)
-        self.spin_qty.setFixedSize(88, 28)
-        self.spin_qty.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.spin_qty.setStyleSheet(
-            "font-family:Consolas,monospace; font-size:13px;")
-        self._syncing = False
-        self._user_set = False
-        self._last_key = None
-        self._max_buy = 0
-        self.spin_qty.valueChanged.connect(self._qty_changed)
-        row.addWidget(self.spin_qty)
-
-        for label, frac in (("半仓", 0.5), ("满仓", 1.0)):
-            b = QtWidgets.QPushButton(label)
-            b.setFixedSize(46, 28)
-            b.clicked.connect(lambda _=False, f=frac: self._quick_qty(f))
-            row.addWidget(b)
+        row.addWidget(self.btn_half)
 
         self.lbl_hint = QtWidgets.QLabel("")
         self.lbl_hint.setStyleSheet("color:#848e9c; font-size:11px;")
@@ -163,7 +154,8 @@ class TradeBar(QtWidgets.QWidget):
             for c in (self.cell_pos, self.cell_equity, self.cell_win,
                       self.cell_return, self.cell_pnl):
                 c.set_value("—")
-            for b in (self.btn_buy, self.btn_sell, self.btn_flat, self.btn_next):
+            for b in (self.btn_buy, self.btn_sell, self.btn_flat, self.btn_half,
+                      self.btn_next):
                 b.setEnabled(False)
             return
 
@@ -183,73 +175,70 @@ class TradeBar(QtWidgets.QWidget):
         self.btn_sell.setEnabled(st.available_qty > 0)
         self.btn_flat.setEnabled(st.available_qty > 0)
         # 满仓可买量：service 已按当前资金 + 佣金/过户费/滑点精算
-        max_buy = int(getattr(st, "max_buy_qty", 0) or 0)
-        if max_buy <= 0:      # 兜底（老状态对象）：粗算，不含费用
-            max_buy = int(st.cash / max(st.bar.close, 0.01) / 100) * 100
-        # 数量上限：能买多少 与 可卖多少 取大，两个方向都能用
-        # 注意：改上限时可能被动改值，需要屏蔽"用户手动改过"的判定
-        self._syncing = True
-        self.spin_qty.setMaximum(max(0, max_buy, st.available_qty))
-        self._syncing = False
-        self._max_buy = max_buy
-        # 换股/换局时重置默认值：默认就是「仓位最大值」（满仓 或 全部持仓）
-        key = (st.session_id, st.symbol)
-        if key != self._last_key:
-            self._last_key = key
-            self._user_set = False
-        self.set_full_qty(max_buy if st.available_qty == 0 else st.available_qty)
+        self._max_buy = int(getattr(st, "max_buy_qty", 0) or 0)
+        if self._max_buy <= 0:      # 兜底（老状态对象）：粗算，不含费用
+            self._max_buy = int(st.cash / max(st.bar.close, 0.01) / 100) * 100
+        self.btn_buy.setEnabled(self._max_buy > 0)
+        self.btn_half.setEnabled(self._max_buy >= 200)
+        # 常驻提示：现在的资金能买多少 / 能卖多少
+        est = float(getattr(st, "est_price", 0) or st.bar.close)
+        if st.available_qty > 0:
+            self.set_base_hint(f"可用 ¥{st.cash:,.2f}　持仓 {st.available_qty:,} 股可卖"
+                               f"　成本 {st.avg_cost:.2f}")
+        else:
+            self.set_base_hint(f"可用 ¥{st.cash:,.2f} ÷ 成交价 {est:.2f} → "
+                               f"全仓可买 {self._max_buy:,} 股（已扣手续费）")
         self._at_end = st.at_end
         self._sync_next()
 
-    # ------------------------------------------------------------ 数量
-    def _qty_changed(self, _value: int) -> None:
-        if not self._syncing:
-            self._user_set = True
-
-    def set_full_qty(self, qty: int) -> None:
-        """把数量设成「仓位最大值」——用户手动改过就不再覆盖"""
-        if self._user_set:
+    # ------------------------------------------------------------ 下单
+    def _buy_full(self) -> None:
+        """买入 = 全仓（用 service 精算好的最大可买量）"""
+        qty = int(self._max_buy)
+        if qty <= 0:
+            self.set_hint("可用资金不足一手（100 股）", False)
             return
-        self._syncing = True
-        self.spin_qty.setValue(max(0, int(qty)))
-        self._syncing = False
+        self.order_requested.emit("buy", qty)
 
-    def _quick_qty(self, frac: float) -> None:
-        """快捷仓位：满仓 = 现有可用资金扣完手续费能买的最大股数"""
+    def _buy_half(self) -> None:
+        """半仓买入：全仓可买量的一半（按整手向下取）"""
+        qty = int(self._max_buy // 2 // 100 * 100)
+        if qty <= 0:
+            self.set_hint("可用资金不足半仓（100 股）", False)
+            return
+        self.order_requested.emit("buy", qty)
+
+    def _sell_all(self) -> None:
         st = self.state
-        if st is None:
-            return
-        price = st.bar.close
-        if price <= 0:
-            return
-        full = int(getattr(st, "max_buy_qty", 0) or self._max_buy or 0)
-        if full <= 0:                     # 兜底：不含费用粗算
-            full = int(st.cash / price // 100) * 100
-        qty = full if frac >= 1.0 else int(full * frac // 100) * 100
-        self._syncing = True
-        self.spin_qty.setValue(max(0, qty))
-        self._syncing = False
-        self._user_set = True
-        label = "满仓" if frac >= 1.0 else ("半仓" if frac >= 0.5 else "快速")
-        est = float(getattr(st, "est_price", 0) or price)
-        hold = st.available_qty
-        tail = f"；持仓 {hold:,} 股可卖" if hold > 0 else ""
-        self.set_hint(
-            f"{label}：可用 ¥{st.cash:,.2f} ÷ 成交价 {est:.2f} → 最多 {full:,} 股"
-            f"（已扣手续费）{tail}", True)
-
-    def _emit(self, side: str) -> None:
-        self.order_requested.emit(side, self.spin_qty.value())
+        if st is not None and st.available_qty > 0:
+            self.order_requested.emit("sell", st.available_qty)
+        else:
+            self.set_hint("当前没有可卖持仓（T+1 冻结中）", False)
 
     def _flat(self) -> None:
-        if self.state and self.state.available_qty > 0:
-            self.order_requested.emit("sell", self.state.available_qty)
+        """平仓 = 清掉全部可卖持仓"""
+        self._sell_all()
 
     # ------------------------------------------------------------ 提示 / 推进按钮
-    def set_hint(self, text: str, ok: bool = True) -> None:
+    def _apply_hint(self, text: str, ok: bool = True) -> None:
         self.lbl_hint.setText(text)
         self.lbl_hint.setStyleSheet(
             f"color:{'#0ecb81' if ok else '#f6465d'}; font-size:11px;")
+
+    def set_base_hint(self, text: str) -> None:
+        """常驻提示（资金 / 可买可卖）；临时提示未过期时暂不覆盖"""
+        self._base_hint = text
+        if not self._hint_timer.isActive():
+            self._apply_hint(text, True)
+
+    def _restore_hint(self) -> None:
+        self._apply_hint(self._base_hint, True)
+
+    def set_hint(self, text: str, ok: bool = True, transient: bool = True) -> None:
+        """下单结果等临时提示，4 秒后自动回退到常驻提示"""
+        self._apply_hint(text, ok)
+        if transient:
+            self._hint_timer.start()
 
     def set_next_enabled(self, enabled: bool) -> None:
         """外部控制（保留接口）：True=正常，False=区间末尾"""

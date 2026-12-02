@@ -18,6 +18,8 @@ UP = "#f6465d"      # 红涨
 DOWN = "#0ecb81"    # 绿跌
 GRID = (60, 70, 85, 110)
 MA_COLORS = {"MA5": "#f0b90b", "MA10": "#38bdf8", "MA20": "#c084fc", "MA60": "#94a3b8"}
+DIF_COLOR = "#eaecef"     # 同花顺：DIF 白
+DEA_COLOR = "#f0b90b"     # 同花顺：DEA 黄
 BG = "#0b0e11"
 
 
@@ -125,6 +127,7 @@ class KLineChart(QtWidgets.QWidget):
         self.show_boll = False
         self.sub_mode = "MACD"
         self._sub_cache: dict[str, tuple] = {}
+        self._in_view_sync = False
 
         self._build_ui()
 
@@ -149,9 +152,10 @@ class KLineChart(QtWidgets.QWidget):
         self.p_main = self.gw.addPlot(row=0, col=0)
         self.p_vol = self.gw.addPlot(row=1, col=0)
         self.p_sub = self.gw.addPlot(row=2, col=0, axisItems={"bottom": self.ax_date})
-        self.gw.ci.layout.setRowStretchFactor(0, 6)
+        # 副图比例对齐同花顺：主图压缩一点，MACD 给足高度才看得清
+        self.gw.ci.layout.setRowStretchFactor(0, 5)
         self.gw.ci.layout.setRowStretchFactor(1, 1)
-        self.gw.ci.layout.setRowStretchFactor(2, 2)
+        self.gw.ci.layout.setRowStretchFactor(2, 2.4)
 
         for p in (self.p_main, self.p_vol, self.p_sub):
             p.showGrid(x=True, y=True, alpha=0.5)
@@ -211,7 +215,9 @@ class KLineChart(QtWidgets.QWidget):
             self.p_main.addItem(it)
             it.setVisible(False)
 
-        self.macd_hist = pg.BarGraphItem(x=[], height=[], width=0.55, brush="#f6465d")
+        # MACD 柱：纯色平涂（pen=None），不要描边/立体感；柱子加宽贴近同花顺
+        self.macd_hist = pg.BarGraphItem(x=[], height=[], width=0.72,
+                                         brush="#f6465d", pen=pg.mkPen(None))
         self.p_sub.addItem(self.macd_hist)
         # MACD 零轴：细虚线，区分红绿柱
         self.macd_zero = pg.InfiniteLine(
@@ -219,9 +225,10 @@ class KLineChart(QtWidgets.QWidget):
                                    style=QtCore.Qt.PenStyle.DashLine))
         self.macd_zero.setZValue(-5)
         self.p_sub.addItem(self.macd_zero, ignoreBounds=True)
-        self.macd_dif = self.p_sub.plot([], [], pen=pg.mkPen("#f0b90b", width=1.6),
+        # 同花顺配色：DIF 白、DEA 黄
+        self.macd_dif = self.p_sub.plot([], [], pen=pg.mkPen(DIF_COLOR, width=1.4),
                                         name="DIF", antialias=True)
-        self.macd_dea = self.p_sub.plot([], [], pen=pg.mkPen("#38bdf8", width=1.6),
+        self.macd_dea = self.p_sub.plot([], [], pen=pg.mkPen(DEA_COLOR, width=1.4),
                                         name="DEA", antialias=True)
         # 副图图例：MACD(12,26,9) DIF/DEA/MACD 数值（跟随十字光标）
         self.sub_legend = pg.TextItem("", color="#c7d0dc", anchor=(0, 0),
@@ -240,9 +247,8 @@ class KLineChart(QtWidgets.QWidget):
         self.vline.setVisible(False)
         self.hline.setVisible(False)
         self.gw.scene().sigMouseMoved.connect(self._on_mouse)
-        # 副图缩放时图例始终贴左上角
-        self.p_sub.getViewBox().sigRangeChanged.connect(
-            lambda *_a: self._place_sub_legend())
+        # 副图缩放/平移时：图例贴左上角、主图 Y 轴跟随、副图自动缩放
+        self.p_sub.getViewBox().sigRangeChanged.connect(self._on_view_changed)
 
     # ------------------------------------------------------------ 竖网格
     def _update_vgrid(self, plot) -> None:
@@ -332,7 +338,8 @@ class KLineChart(QtWidgets.QWidget):
             colors = [UP if x >= 0 else DOWN for x in np.nan_to_num(hist)]
             self.p_sub.removeItem(self.macd_hist)
             self.macd_hist = pg.BarGraphItem(x=np.arange(n), height=np.nan_to_num(hist),
-                                             width=0.55, brushes=colors)
+                                             width=0.72, brushes=colors,
+                                             pen=pg.mkPen(None))
             self.p_sub.addItem(self.macd_hist)
             self.macd_dif.setData(np.arange(n), dif)
             self.macd_dea.setData(np.arange(n), dea)
@@ -416,10 +423,31 @@ class KLineChart(QtWidgets.QWidget):
         right = 2 * n - left          # 以最新一根(n-1)为中心对称
         self.p_sub.setXRange(left - 1, right, padding=0)
         self._auto_y()
+        self.p_vol.enableAutoRange(axis="y")
+        self.p_sub.enableAutoRange(axis="y")
         self._fit_labels()
         self._update_vgrid(self.p_main)
         self._update_vgrid(self.p_vol)
         self._set_sub_legend(None)
+
+    # ------------------------------------------------------------ 视图联动
+    def _on_view_changed(self, *_a) -> None:
+        """X 轴缩放/平移后：图例贴左上、主图 Y 轴按新范围重算、副图自动缩放
+
+        修复「缩放时 K 线超出视野 / 看不全」——以前 Y 只在 set_series 时算一次。
+        """
+        if self._in_view_sync:
+            return
+        self._in_view_sync = True
+        try:
+            self._place_sub_legend()
+            if not self.bars:
+                return
+            self._auto_y()
+            self.p_vol.enableAutoRange(axis="y")
+            self.p_sub.enableAutoRange(axis="y")
+        finally:
+            self._in_view_sync = False
 
     # ------------------------------------------------------------ 副图图例
     def _place_sub_legend(self) -> None:
@@ -436,29 +464,30 @@ class KLineChart(QtWidgets.QWidget):
             self.sub_legend.setText("")
             return
         i = len(self.bars) - 1 if idx is None else min(max(idx, 0), len(self.bars) - 1)
-        gray, yel, blu = "#848e9c", "#f0b90b", "#38bdf8"
+        gray = "#848e9c"
         try:
             if self.sub_mode == "MACD" and "MACD" in self._sub_cache:
                 dif, dea, hist = self._sub_cache["MACD"]
                 v = float(np.nan_to_num(hist[i], nan=0.0))
                 col = UP if v >= 0 else DOWN
+                # 顺序与同花顺一致：MACD(12,26,9) MACD / DIF / DEA
                 html = (f'<span style="color:{gray}">MACD(12,26,9)</span>　'
-                        f'<span style="color:{gray}">DIF</span> '
-                        f'<span style="color:{yel}">{dif[i]:+.3f}</span>　'
-                        f'<span style="color:{gray}">DEA</span> '
-                        f'<span style="color:{blu}">{dea[i]:+.3f}</span>　'
                         f'<span style="color:{gray}">MACD</span> '
-                        f'<span style="color:{col}">{v:+.3f}</span>')
+                        f'<span style="color:{col}">{v:+.3f}</span>　'
+                        f'<span style="color:{gray}">DIF</span> '
+                        f'<span style="color:{DIF_COLOR}">{dif[i]:+.3f}</span>　'
+                        f'<span style="color:{gray}">DEA</span> '
+                        f'<span style="color:{DEA_COLOR}">{dea[i]:+.3f}</span>')
             elif self.sub_mode == "KDJ" and "KDJ" in self._sub_cache:
                 k, d, j = self._sub_cache["KDJ"]
                 html = (f'<span style="color:{gray}">KDJ(9,3,3)</span>　'
-                        f'<span style="color:{yel}">K {k[i]:.2f}</span>　'
-                        f'<span style="color:{blu}">D {d[i]:.2f}</span>　'
+                        f'<span style="color:#f0b90b">K {k[i]:.2f}</span>　'
+                        f'<span style="color:#38bdf8">D {d[i]:.2f}</span>　'
                         f'<span style="color:#c084fc">J {j[i]:.2f}</span>')
             elif self.sub_mode == "RSI" and "RSI" in self._sub_cache:
                 (r,) = self._sub_cache["RSI"]
                 html = (f'<span style="color:{gray}">RSI(14)</span>　'
-                        f'<span style="color:{yel}">{r[i]:.2f}</span>')
+                        f'<span style="color:#f0b90b">{r[i]:.2f}</span>')
             else:
                 self.sub_legend.setText("")
                 return

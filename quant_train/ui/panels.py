@@ -586,6 +586,22 @@ class ReviewPanel(QtWidgets.QWidget):
             self.lbl_date.setText(f"复盘日：{trade_date}")
             self.reset_form()
 
+    def on_trade(self, side: str) -> None:
+        """下单成功后自动填复盘表单（优先按买入操作）
+
+        只在表单还是「无事发生」默认值时才改，用户手选了其他项就不覆盖。
+        买入 → 机会「有 - 已做」+ 性质「计划内执行」
+        卖出 → 性质「计划内执行」（机会保持用户选择）
+        """
+        if side == "buy":
+            if self.cb_q2.currentText() in ("", "没有机会"):
+                self.cb_q2.setCurrentText("有 - 已做")
+            if self.cb_q3.currentText() in ("", "无操作"):
+                self.cb_q3.setCurrentText("计划内执行")
+        elif side == "sell":
+            if self.cb_q3.currentText() in ("", "无操作"):
+                self.cb_q3.setCurrentText("计划内执行")
+
     def payload(self) -> dict:
         return {
             "q1_trend": self.cb_q1.currentText(),
