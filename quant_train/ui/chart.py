@@ -23,6 +23,21 @@ DEA_COLOR = "#f0b90b"     # 同花顺：DEA 黄
 BG = "#0b0e11"
 
 
+def fmt_compact(v: float) -> str:
+    """成交量紧凑写法：3.67M / 15M / 820K（替代 1.5e+07 这种看不懂的科学计数）"""
+    a = abs(v)
+    if a >= 1e9:
+        num, unit = v / 1e9, "B"
+    elif a >= 1e6:
+        num, unit = v / 1e6, "M"
+    elif a >= 1e3:
+        num, unit = v / 1e3, "K"
+    else:
+        return f"{v:.0f}"
+    s = f"{num:.2f}".rstrip("0").rstrip(".")
+    return f"{s}{unit}"
+
+
 class DateAxis(pg.AxisItem):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -34,6 +49,22 @@ class DateAxis(pg.AxisItem):
             i = int(round(v))
             out.append(self.dates[i] if 0 <= i < len(self.dates) else "")
         return out
+
+
+class VolumeAxis(pg.AxisItem):
+    """成交量轴：刻度按 K/M/B 显示（5M、10M、15M）"""
+
+    def tickStrings(self, values, scale, spacing):
+        return [fmt_compact(v) for v in values]
+
+
+class SmartAxis(pg.AxisItem):
+    """副图共用轴：数值 ≥ 1 万（成交量）用 K/M，否则保持默认小数刻度"""
+
+    def tickStrings(self, values, scale, spacing):
+        if all(abs(v) < 1e4 for v in values):
+            return super().tickStrings(values, scale, spacing)
+        return [fmt_compact(v) for v in values]
 
 
 class CandleItem(pg.GraphicsObject):
@@ -127,6 +158,7 @@ class KLineChart(QtWidgets.QWidget):
         self.show_boll = False
         self.sub_mode = "MACD"
         self._sub_cache: dict[str, tuple] = {}
+        self._vol_ma: dict[str, np.ndarray] = {}
         self._in_view_sync = False
 
         self._build_ui()
@@ -150,8 +182,11 @@ class KLineChart(QtWidgets.QWidget):
         self.ax_date.setTextPen("#848e9c")
 
         self.p_main = self.gw.addPlot(row=0, col=0)
-        self.p_vol = self.gw.addPlot(row=1, col=0)
-        self.p_sub = self.gw.addPlot(row=2, col=0, axisItems={"bottom": self.ax_date})
+        self.p_vol = self.gw.addPlot(row=1, col=0,
+                                     axisItems={"left": VolumeAxis(orientation="left")})
+        self.p_sub = self.gw.addPlot(row=2, col=0,
+                                     axisItems={"bottom": self.ax_date,
+                                                "left": SmartAxis(orientation="left")})
         # 副图比例对齐同花顺：主图压缩一点，MACD 给足高度才看得清
         self.gw.ci.layout.setRowStretchFactor(0, 5)
         self.gw.ci.layout.setRowStretchFactor(1, 1)
@@ -195,6 +230,19 @@ class KLineChart(QtWidgets.QWidget):
 
         self.vol_bars = VolumeItem()
         self.p_vol.addItem(self.vol_bars)
+        # 成交量均线（量 MA5 / MA10，参考软件在成交量窗内展示，单位为 K/M）
+        self.vol_ma5 = self.p_vol.plot([], [], name="量MA5",
+                                       pen=pg.mkPen(MA_COLORS["MA5"], width=1.0),
+                                       antialias=True)
+        self.vol_ma10 = self.p_vol.plot([], [], name="量MA10",
+                                        pen=pg.mkPen(MA_COLORS["MA10"], width=1.0),
+                                        antialias=True)
+        self.vol_legend = pg.TextItem("", color="#c7d0dc", anchor=(0, 0),
+                                      fill=pg.mkBrush(11, 14, 17, 175),
+                                      border=pg.mkPen((60, 70, 85, 120)))
+        self.vol_legend.setFont(QtGui.QFont("Consolas", 8))
+        self.vol_legend.setZValue(60)
+        self.p_vol.addItem(self.vol_legend, ignoreBounds=True)
 
         self.ma_items: dict[str, pg.PlotDataItem] = {}
         self.boll_items: list[pg.PlotDataItem] = []
@@ -298,7 +346,10 @@ class KLineChart(QtWidgets.QWidget):
         n = len(bars)
         if n == 0:
             self._sub_cache = {}
+            self._vol_ma = {}
             self.sub_legend.setText("")
+            self.vol_legend.setText("")
+            self.info.setText("—")
             return
         o = np.array([b.open for b in bars])
         h = np.array([b.high for b in bars])
@@ -309,6 +360,10 @@ class KLineChart(QtWidgets.QWidget):
         self.ax_date.dates = [b.date for b in bars]
         self.candles.set_data(o, h, l, c)
         self.vol_bars.set_data(o, c, v)
+        # 成交量均线：量 MA5 / MA10
+        self._vol_ma = {"MA5": ind.ma(v, 5), "MA10": ind.ma(v, 10)}
+        self.vol_ma5.setData(np.arange(n), self._vol_ma["MA5"])
+        self.vol_ma10.setData(np.arange(n), self._vol_ma["MA10"])
 
         # MA
         for key in list(self.ma_items):
@@ -365,9 +420,19 @@ class KLineChart(QtWidgets.QWidget):
             self.macd_dea.setVisible(True)
             self.macd_zero.setVisible(False)
         else:  # VOL
+            # 成交量副图：柱 + 量 MA5/MA10（与上方成交量窗一致）
+            v5, v10 = self._vol_ma["MA5"], self._vol_ma["MA10"]
+            self._sub_cache["VOL"] = (v, v5, v10)
+            colors = [UP if c[i] >= o[i] else DOWN for i in range(n)]
             self.p_sub.removeItem(self.macd_hist)
-            self.macd_dif.setVisible(False)
-            self.macd_dea.setVisible(False)
+            self.macd_hist = pg.BarGraphItem(x=np.arange(n), height=v,
+                                             width=0.72, brushes=colors,
+                                             pen=pg.mkPen(None))
+            self.p_sub.addItem(self.macd_hist)
+            self.macd_dif.setData(np.arange(n), v5)
+            self.macd_dea.setData(np.arange(n), v10)
+            self.macd_dif.setVisible(True)
+            self.macd_dea.setVisible(True)
             self.macd_zero.setVisible(False)
 
         # 买卖标注
@@ -423,12 +488,17 @@ class KLineChart(QtWidgets.QWidget):
         right = 2 * n - left          # 以最新一根(n-1)为中心对称
         self.p_sub.setXRange(left - 1, right, padding=0)
         self._auto_y()
-        self.p_vol.enableAutoRange(axis="y")
-        self.p_sub.enableAutoRange(axis="y")
+        self._auto_sub_y()
         self._fit_labels()
         self._update_vgrid(self.p_main)
         self._update_vgrid(self.p_vol)
+        # 刷新后十字光标回到隐藏态，数据条/图例回到「当天」，避免与旧位置错位
+        self.vline.setVisible(False)
+        self.hline.setVisible(False)
         self._set_sub_legend(None)
+        self._set_vol_legend(None)
+        # 顶部数据条默认显示「当天」的开高低收/量/MA；进入下一交易日即刷新
+        self._set_info(None)
 
     # ------------------------------------------------------------ 视图联动
     def _on_view_changed(self, *_a) -> None:
@@ -444,19 +514,23 @@ class KLineChart(QtWidgets.QWidget):
             if not self.bars:
                 return
             self._auto_y()
-            self.p_vol.enableAutoRange(axis="y")
-            self.p_sub.enableAutoRange(axis="y")
+            self._auto_sub_y()
         finally:
             self._in_view_sync = False
 
     # ------------------------------------------------------------ 副图图例
     def _place_sub_legend(self) -> None:
-        """把副图图例贴在视窗左上角（不受缩放影响）"""
+        """把副图/成交量图例贴在各自视窗左上角（不受缩放影响）"""
         try:
             (x0, _x1), (_y0, y1) = self.p_sub.getViewBox().viewRange()
         except Exception:
             return
         self.sub_legend.setPos(x0, y1)
+        try:
+            (vx0, _vx1), (_vy0, vy1) = self.p_vol.getViewBox().viewRange()
+        except Exception:
+            return
+        self.vol_legend.setPos(vx0, vy1)
 
     def _set_sub_legend(self, idx: int | None = None) -> None:
         """副图图例文本：MACD(12,26,9) DIF/DEA/MACD 数值；idx=None 取最新一根"""
@@ -488,6 +562,18 @@ class KLineChart(QtWidgets.QWidget):
                 (r,) = self._sub_cache["RSI"]
                 html = (f'<span style="color:{gray}">RSI(14)</span>　'
                         f'<span style="color:#f0b90b">{r[i]:.2f}</span>')
+            elif self.sub_mode == "VOL" and "VOL" in self._sub_cache:
+                _v, v5, v10 = self._sub_cache["VOL"]
+
+                def _vfmt(arr) -> str:
+                    x = float(arr[i]) if i < len(arr) else float("nan")
+                    return fmt_compact(x) if np.isfinite(x) else "—"
+
+                html = (f'<span style="color:{gray}">成交量</span>　'
+                        f'<span style="color:{MA_COLORS["MA5"]}">量MA5 '
+                        f'{_vfmt(v5)}</span>　'
+                        f'<span style="color:{MA_COLORS["MA10"]}">量MA10 '
+                        f'{_vfmt(v10)}</span>')
             else:
                 self.sub_legend.setText("")
                 return
@@ -495,6 +581,25 @@ class KLineChart(QtWidgets.QWidget):
         except (IndexError, KeyError, TypeError, ValueError):
             self.sub_legend.setText("")
             return
+        self._place_sub_legend()
+
+    def _set_vol_legend(self, idx: int | None = None) -> None:
+        """成交量图例：量 MA5 / MA10（K/M 单位）；idx=None 取最新一根"""
+        if not self.bars or not self._vol_ma:
+            self.vol_legend.setText("")
+            return
+        i = len(self.bars) - 1 if idx is None else min(max(idx, 0), len(self.bars) - 1)
+        parts = ['<span style="color:#848e9c">量</span>']
+        for key, color in (("MA5", MA_COLORS["MA5"]), ("MA10", MA_COLORS["MA10"])):
+            arr = self._vol_ma.get(key)
+            if arr is None or i >= len(arr) or not np.isfinite(arr[i]):
+                continue
+            parts.append(f'<span style="color:{color}">{key} '
+                         f'{fmt_compact(float(arr[i]))}</span>')
+        if len(parts) == 1:
+            self.vol_legend.setText("")
+            return
+        self.vol_legend.setHtml("　".join(parts))
         self._place_sub_legend()
 
     def _marker_text(self, m: dict, is_buy: bool, price: float) -> pg.TextItem:
@@ -530,6 +635,56 @@ class KLineChart(QtWidgets.QWidget):
         pad_bottom = span * (0.20 if any(m.get("side") == "buy" for m in recent) else 0.08)
         pad_top = span * (0.32 if any(m.get("side") == "sell" for m in recent) else 0.08)
         self.p_main.setYRange(lo - pad_bottom, hi + pad_top, padding=0)
+
+    def _visible_slice(self) -> tuple[int, int]:
+        """当前 X 可视范围对应的 bar 下标区间 [i0, i1)"""
+        n = len(self.bars)
+        if n == 0:
+            return 0, 0
+        x0, x1 = self.p_sub.getViewBox().viewRange()[0]
+        i0 = max(0, int(np.floor(x0)))
+        i1 = min(n, int(np.ceil(x1)) + 1)
+        if i1 <= i0:
+            return 0, n
+        return i0, i1
+
+    def _auto_sub_y(self) -> None:
+        """成交量 / 副图 Y 轴按**当前可视区间**定标（动态跟随缩放/平移）
+
+        以前用 enableAutoRange，pyqtgraph 会按全部已揭示数据算范围：
+        数据一多，可视区间的 MACD 只占整个范围的一小条，
+        线条就被压成一条几乎水平的弧线（看起来“过于平滑”）。
+        """
+        if not self.bars:
+            return
+        i0, i1 = self._visible_slice()
+        # 成交量（含量 MA5/MA10，均线取可视区间内的值避免超界）
+        vols = [b.volume for b in self.bars[i0:i1]]
+        vmax = max(vols) if vols else 0.0
+        for arr in self._vol_ma.values():
+            seg = np.asarray(arr[i0:i1], dtype="float64")
+            seg = seg[np.isfinite(seg)]
+            if seg.size:
+                vmax = max(vmax, float(seg.max()))
+        self.p_vol.setYRange(0.0, max(float(vmax) * 1.06, 1.0), padding=0)
+        # 副图指标
+        key = self.sub_mode
+        if key not in self._sub_cache:
+            return
+        segs = [np.asarray(a[i0:i1], dtype="float64") for a in self._sub_cache[key]]
+        vals = np.concatenate(segs) if segs else np.array([])
+        vals = vals[np.isfinite(vals)]
+        if vals.size == 0:
+            return
+        lo, hi = float(vals.min()), float(vals.max())
+        if self.sub_mode == "MACD":
+            lo, hi = min(lo, 0.0), max(hi, 0.0)
+        elif self.sub_mode == "VOL":
+            lo = min(lo, 0.0)
+        elif self.sub_mode in ("KDJ", "RSI"):
+            lo, hi = min(lo, 0.0), max(hi, 100.0)
+        span = (hi - lo) or 1.0
+        self.p_sub.setYRange(lo - span * 0.10, hi + span * 0.10, padding=0)
 
     def _fit_labels(self) -> None:
         """把超出绘图区的买卖标注文字自动挪回可见范围（否则会被上边框截掉）"""
@@ -576,32 +731,21 @@ class KLineChart(QtWidgets.QWidget):
         if self.bars:
             self.set_series(self.bars, self.markers, self.cost_line, show_last)
 
-    # ------------------------------------------------------------ 交互
-    def _on_mouse(self, pos) -> None:
+    # ------------------------------------------------------------ 顶部数据条
+    def _set_info(self, idx: int | None = None) -> None:
+        """数据条：开高低收/量/MA。idx=None 取最新一根（进入下一交易日即刷新）"""
         if not self.bars:
+            self.info.setText("—")
             return
-        vb = self.p_main.getViewBox()
-        if not self.p_main.sceneBoundingRect().contains(pos):
-            self.vline.setVisible(False)
-            self.hline.setVisible(False)
-            self._set_sub_legend(None)
-            return
-        pt = vb.mapSceneToView(pos)
-        i = int(round(pt.x()))
-        if not (0 <= i < len(self.bars)):
-            return
+        i = len(self.bars) - 1 if idx is None else min(max(idx, 0), len(self.bars) - 1)
         bar = self.bars[i]
-        self.vline.setPos(i)
-        self.hline.setPos(pt.y())
-        self.vline.setVisible(True)
-        self.hline.setVisible(True)
         chg = ((bar.close / bar.preclose - 1) * 100) if bar.preclose else 0.0
         parts = [
             f"{bar.date}",
             f"开 {bar.open:.2f}", f"高 {bar.high:.2f}", f"低 {bar.low:.2f}",
             f"收 {bar.close:.2f}",
             f"{chg:+.2f}%",
-            f"量 {bar.volume/1e4:.1f}万",
+            f"量 {fmt_compact(bar.volume)}",
         ]
         for period in self.ma_periods:
             if i >= period - 1:
@@ -610,7 +754,38 @@ class KLineChart(QtWidgets.QWidget):
         if bar.tradestatus == 0:
             parts.append("停牌")
         self.info.setText("　".join(parts))
+
+    # ------------------------------------------------------------ 交互
+    def _on_mouse(self, pos) -> None:
+        if not self.bars:
+            return
+        # 主图/成交量/副图任一窗格内移动都按 X 坐标联动读数
+        over_main = self.p_main.sceneBoundingRect().contains(pos)
+        i = None
+        for plot in (self.p_main, self.p_vol, self.p_sub):
+            if plot.sceneBoundingRect().contains(pos):
+                j = int(round(plot.getViewBox().mapSceneToView(pos).x()))
+                if 0 <= j < len(self.bars):
+                    i = j
+                break
+        if i is None:
+            self.vline.setVisible(False)
+            self.hline.setVisible(False)
+            self._set_sub_legend(None)
+            self._set_vol_legend(None)
+            self._set_info(None)
+            return
+        self.vline.setPos(i)
+        self.vline.setVisible(True)
+        if over_main:
+            pt = self.p_main.getViewBox().mapSceneToView(pos)
+            self.hline.setPos(pt.y())
+            self.hline.setVisible(True)
+        else:
+            self.hline.setVisible(False)
+        self._set_info(i)
         self._set_sub_legend(i)
+        self._set_vol_legend(i)
 
 
 class ChartPanel(QtWidgets.QWidget):
