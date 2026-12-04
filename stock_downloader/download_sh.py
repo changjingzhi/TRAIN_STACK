@@ -7,7 +7,7 @@
     科创板  688 / 689
 自动排除 B 股（900xxx）、指数（000xxx.SH）、基金、债券。
 
-输出与 `quant_train/importer.py` 严格对齐（可直接「批量导入目录」）：
+输出与 `quant_train/importer.py` 严格对齐（可直接用训练台「导入 CSV」导入）：
     文件名   out_sh/600000.SH_1d.csv
     表头     symbol,date,open,high,low,close,volume,amount,preclose,pct_chg,
              turnover,tradestatus,is_st,adjust,source,name,pe_ttm,pb_mrq
@@ -378,7 +378,8 @@ def clear_progress(outdir: Path) -> None:
 def pack_zip(outdir: Path, start: str, end: str, adjust: str) -> Path | None:
     """把已下载的 CSV 打成 zip，放在 outdir 同级目录（不会把自己装进去）
 
-    解压后直接得到一串 `600000.SH_1d.csv`，训练台「批量导入目录…」选解压目录即可
+    解压后直接得到一串 `600000.SH_1d.csv`；训练台「导入 CSV」逐个导入，
+    或拷到 `data/csv/` 后跑 `python tools/seed.py` 批量入库
     """
     files = [p for p in sorted(outdir.glob("*.csv")) if p.is_file()]
     if not files:
@@ -577,7 +578,8 @@ def main(argv: list[str] | None = None) -> int:
         # 自动打包，方便直接 scp 回本地
         if not args.no_zip:
             pack_zip(outdir, args.start, args.end, args.adjust)
-        log.info("把整个目录（或上面的 zip）拷回本地后，训练台「批量导入目录…」选择它即可")
+        log.info("把整个目录（或上面的 zip）拷回本地后，用训练台「导入 CSV」逐个导入，"
+                 "或拷到 data/csv/ 后跑 python tools/seed.py 批量入库")
         return 130 if interrupted else (0 if not failed else 1)
     finally:
         if not closed:

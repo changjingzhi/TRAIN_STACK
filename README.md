@@ -44,7 +44,7 @@ python tools\seed.py
 python run.py
 ```
 
-也可以直接在界面里用「导入 CSV / 批量导入目录」导入已有的日线 CSV。
+也可以直接在界面里用「导入 CSV」导入已有的日线 CSV（在文件对话框里选对应的 `xxx_1d.csv`）。
 
 ## 目录结构
 

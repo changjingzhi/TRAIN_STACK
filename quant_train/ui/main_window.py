@@ -11,9 +11,10 @@ from .. import APP_TITLE, config
 from ..db import Database
 from ..domain import account
 from ..exporter import export_operations_txt, session_export_dir
-from ..importer import import_csv, import_folder
+from ..importer import import_csv
 from ..service import TradingService
 from .chart import ChartPanel
+from .knowledge_dialog import KnowledgeDialog
 from .panels import ReviewPanel, TablePanel
 from .records_dialog import RecordsDialog
 from .settings_dialog import SettingsDialog, ask_wait_seconds
@@ -155,6 +156,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._gate_persist_at = 0.0
         self._pending_advance = False
         self._records: dict[str, RecordsDialog] = {}
+        self._knowledge: KnowledgeDialog | None = None
 
         self.setWindowTitle(f"{APP_TITLE}  v{__import__('quant_train').__version__}")
         self.resize(1240, 700)
@@ -253,12 +255,13 @@ class MainWindow(QtWidgets.QMainWindow):
                           "打开复盘记录窗口"))
         bar.addAction(act("决策日志", lambda: self.open_records("decisions"),
                           "打开决策日志窗口"))
+        bar.addAction(act("量价知识", self.open_knowledge,
+                          "复习量价关系：12 种典型形态与优先级"))
         bar.addSeparator()
 
         bar.addAction(act("新建训练", self.on_new_session))
         bar.addAction(act("随机训练", self.on_random_session))
         bar.addAction(act("导入 CSV", self.on_import))
-        bar.addAction(act("批量导入目录", self.on_import_folder))
         bar.addSeparator()
         bar.addAction(act("刷新", lambda: self.refresh_all(rebuild_chart=True)))
 
@@ -273,7 +276,6 @@ class MainWindow(QtWidgets.QMainWindow):
         m_file.addAction(act("新建训练…", self.on_new_session))
         m_file.addAction(act("随机训练…", self.on_random_session))
         m_file.addAction(act("导入 CSV…", self.on_import))
-        m_file.addAction(act("批量导入目录…", self.on_import_folder))
         m_file.addSeparator()
         m_file.addAction(act("导出操作记录（TXT）", self.on_export_txt))
         m_file.addAction(act("打开导出目录", lambda: QtGui.QDesktopServices.openUrl(
@@ -290,6 +292,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m_view.addAction(act("交易记录…", lambda: self.open_records("trades")))
         m_view.addAction(act("复盘记录…", lambda: self.open_records("reviews")))
         m_view.addAction(act("决策日志…", lambda: self.open_records("decisions")))
+        m_view.addAction(act("量价知识…", self.open_knowledge))
         m_view.addSeparator()
         m_view.addAction(act("保存当前布局…", self.on_save_layout))
         m_view.addAction(act("载入已存布局…", self.on_load_layout))
@@ -546,30 +549,23 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "创建失败", str(exc))
 
     def on_import(self) -> None:
-        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "选择 CSV 文件", str(config.CSV_DIR), "CSV 文件 (*.csv)")
-        if not paths:
-            return
-        msgs = []
-        for p in paths:
-            res = import_csv(self.db, p)
-            msgs.append(res.summary() + ("\n  " + "\n  ".join(res.errors[:5]) if res.errors else "")
-                        + ("\n  ! " + "\n  ! ".join(res.warnings[:3]) if res.warnings else ""))
-        self.svc.invalidate_cache()
-        QtWidgets.QMessageBox.information(self, "导入结果", "\n\n".join(msgs))
-        self.refresh_all(rebuild_chart=True)
+        """导入单个日线 CSV（一次一只股票）
 
-    def on_import_folder(self) -> None:
-        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "选择 CSV 目录",
-                                                            str(config.CSV_DIR))
-        if not folder:
+        目录批量导入已移除：数据量大时会在 UI 线程里长时间占满内存把程序拖死；
+        需要批量入库请直接用 `python tools/seed.py`。
+        """
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "选择 CSV 文件（单个）", str(config.CSV_DIR), "CSV 文件 (*.csv)")
+        if not path:
             return
-        results = import_folder(self.db, folder)
+        res = import_csv(self.db, path)
+        msg = res.summary()
+        if res.errors:
+            msg += "\n  " + "\n  ".join(res.errors[:5])
+        if res.warnings:
+            msg += "\n  ! " + "\n  ! ".join(res.warnings[:3])
         self.svc.invalidate_cache()
-        ok = sum(1 for r in results if r.ok)
-        detail = "\n".join(r.summary() for r in results[:20])
-        QtWidgets.QMessageBox.information(
-            self, "批量导入", f"共 {len(results)} 个文件，成功 {ok} 个\n\n{detail}")
+        QtWidgets.QMessageBox.information(self, "导入结果", msg)
         self.refresh_all(rebuild_chart=True)
 
     def on_order(self, side: str, qty: int) -> None:
@@ -661,6 +657,14 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg.raise_()
         dlg.activateWindow()
         return dlg
+
+    def open_knowledge(self) -> None:
+        """「量价知识」按钮：打开量价关系速查弹窗（复习用，可一边看 K 线一边翻）"""
+        if self._knowledge is None:
+            self._knowledge = KnowledgeDialog(self)
+        self._knowledge.show()
+        self._knowledge.raise_()
+        self._knowledge.activateWindow()
 
     # ------------------------------------------------------------ 导出
     def on_export_txt(self) -> None:

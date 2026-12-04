@@ -24,7 +24,7 @@ stock_downloader/
 | 复权 | 默认 `qfq` 前复权（训练台默认即 qfq，**同一只股票不要混用复权方式**） |
 
 训练台 `importer.py` 的表头别名（`symbol/code/代码`、`date/timestamp/日期`…）全部兼容，
-所以这份 CSV 也可以直接被「导入 CSV…」或「批量导入目录…」使用。
+所以这份 CSV 也可以直接被训练台的「导入 CSV…」使用（一次选一个文件）。
 
 ---
 
@@ -73,7 +73,8 @@ tail -f out_sh/download.log
 
 - 输出目录 `out_sh/`（`-o/--outdir` 可改），含 `download.log` 与断点 `.progress_sh.json`
 - **下完自动打包**：`out_sh_2020-01-01_2025-09-30.zip`（放在 `out_sh` 同级，只含 CSV），
-  直接 `scp` 回本地，解压后用训练台「批量导入目录…」即可；不想打包加 `--no-zip`
+  直接 `scp` 回本地，解压后用训练台「导入 CSV…」逐个导入（或拷到 `data/csv/` 后跑
+  `python tools/seed.py` 批量入库）；不想打包加 `--no-zip`
 - Ctrl+C 安全：重跑**完全相同**的命令自动从断点继续（`--reset` 放弃重来）
 - 每 30 只自动重新登录一次；单只失败自动重试 3 次，结束打印失败清单，重跑 `--incremental` 补齐
 - `--with-valuation` 额外下载 `peTTM/pbMRQ`；`--adjust hfq|none` 切换复权方式
@@ -184,8 +185,8 @@ scp user@your-server:~/stock_downloader/out.tar.gz .
 
 | 方式 | 操作 |
 | --- | --- |
-| **A. 放进数据目录批量导入** | 把 CSV 拷到 `TRAIN_STACK/data/csv/`，然后 `python tools/seed.py` |
-| **B. UI 导入** | 打开训练台 → 工具栏「批量导入目录…」→ 选择解压出的 CSV 目录 |
+| **A. 拷进数据目录批量入库** | 把 CSV 拷到 `TRAIN_STACK/data/csv/`，然后 `python tools/seed.py` |
+| **B. UI 导入** | 打开训练台 → 工具栏「导入 CSV…」→ 选解压目录里的某个 CSV（一次一个文件） |
 
 导入后可在「库内行情」里看到每只股票的 `根数 / 日期区间`。
 

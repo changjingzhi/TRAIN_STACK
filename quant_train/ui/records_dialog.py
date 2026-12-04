@@ -22,10 +22,10 @@ QTableWidget, QTableView { color: #eaecef; background: #0d1218; }
 """
 
 
-class _Header(QtWidgets.QWidget):
-    """可拖动窗口的标题行"""
+class DialogHeader(QtWidgets.QWidget):
+    """无边框弹窗的可拖动标题行（记录 / 量价知识共用）"""
 
-    def __init__(self, dialog: "RecordsDialog"):
+    def __init__(self, dialog: QtWidgets.QWidget):
         super().__init__(dialog)
         self._dlg = dialog
         self._drag: QtCore.QPoint | None = None
@@ -87,7 +87,7 @@ class RecordsDialog(QtWidgets.QDialog):
         lay.setSpacing(0)
 
         # -------- 自绘标题行（标题 + 条数 + 刷新 + 关闭，可拖动） --------
-        self.header = _Header(self)
+        self.header = DialogHeader(self)
         bar = QtWidgets.QHBoxLayout(self.header)
         bar.setContentsMargins(10, 6, 8, 6)
         bar.setSpacing(8)
