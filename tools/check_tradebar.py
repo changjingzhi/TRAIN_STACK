@@ -61,6 +61,14 @@ def main() -> int:
     got = {}
     tb.order_requested.connect(lambda side, qty: got.update(side=side, qty=qty))
 
+    # 新规则：当天先保存评估才能买入（否则买入/半仓按钮处于禁用态）
+    svc.save_review({"q1_trend": "看不清", "q2_opportunity": "没有机会",
+                     "q3_json": "{}", "q4_json": "{}"},
+                    session_id=svc.current_session_id(),
+                    trade_date=svc.state().cursor_date)
+    win.refresh_all(rebuild_chart=False)
+    app.processEvents()
+
     tb._buy_half()
     half = tb._max_buy // 2 // 100 * 100
     check("半仓买入 = 全仓一半（整手）",

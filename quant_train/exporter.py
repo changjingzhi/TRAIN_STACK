@@ -1,7 +1,7 @@
-"""导出：决策记录 / 交易记录 / 每日复盘 / 整局训练报告
+"""导出：决策记录 / 交易记录 / 每日评估 / 整局训练报告
 
 统一使用 UTF-8 with BOM（utf-8-sig），Excel 双击直接不乱码。
-决策导出会带出当天的复盘内容（走势/机会/性质/关注/打分）。
+决策导出会带出当天的评估内容（走势/机会/性质/量价对照/规则）。
 """
 from __future__ import annotations
 
@@ -13,17 +13,23 @@ from pathlib import Path
 
 from . import config
 from .db import Database
+from .domain import journal
+from .domain.market_context import compare_vp
 
 DECISION_HEADER = [
-    "日期", "方向", "市场趋势", "技术面", "基本面", "适合入场", "风险", "预期周期",
-    "买入理由", "卖出理由", "止损价", "止盈价", "按计划执行", "备注", "当日复盘",
-    "快照", "创建时间",
+    "日期", "方向", "市场趋势", "成交价", "数量", "盈亏", "量价(程序)", "趋势阶段",
+    "前期高点距离", "均线排列", "价格结构", "技术面", "基本面", "适合入场", "风险",
+    "预期周期", "买入理由", "卖出理由", "止损价", "止盈价", "卖出原因",
+    "实际最大浮亏", "按计划执行", "备注", "当日评估", "快照", "创建时间",
 ]
 TRADE_HEADER = [
     "日期", "方向", "成交价", "数量", "成交额", "佣金", "印花税", "过户费",
-    "费用合计", "委托类型", "关联决策ID",
+    "费用合计", "盈亏", "最大浮亏", "委托类型", "关联决策ID",
 ]
-REVIEW_HEADER = ["日期", "今日走势", "交易机会", "操作性质", "明日关注", "打分", "是否跳过"]
+REVIEW_HEADER = [
+    "日期", "今日走势", "交易机会", "操作性质", "我的量价判断", "程序量价",
+    "量价对照", "明日关注", "止损计划", "卖出原因", "符合规则", "是否跳过",
+]
 
 
 def _tags(raw) -> str:
@@ -50,7 +56,7 @@ def _write_csv(path: Path, header: list[str], rows: list[list]) -> int:
 
 
 def _dict_value(raw, key: str) -> str:
-    """从 json 字段里取一个键（复盘 q3/q4 存的是 {type: ...} / {watch: ...}）"""
+    """从 json 字段里取一个键（评估 q3/q4 存的是 {type: ...} / {watch: ...}）"""
     if not raw:
         return ""
     try:
@@ -63,11 +69,11 @@ def _dict_value(raw, key: str) -> str:
 
 
 def format_review(r) -> str:
-    """把一条复盘压成一行可读文本"""
+    """把一条评估压成一行可读文本"""
     if r is None:
         return ""
     if r["skipped"]:
-        return "（跳过未复盘）"
+        return "（跳过未评估）"
     parts: list[str] = []
     if r["q1_trend"]:
         parts.append(f"走势:{r['q1_trend']}")
@@ -76,16 +82,31 @@ def format_review(r) -> str:
     q3 = _dict_value(r["q3_json"], "type")
     if q3:
         parts.append(f"性质:{q3}")
+    if r["vp_user"] or r["vp_program"]:
+        cmp_text = compare_vp(r["vp_user"], r["vp_program"])
+        parts.append(f"量价:{r['vp_user'] or '—'}/程序:{r['vp_program'] or '—'}({cmp_text})")
+    if r["plan_stop"]:
+        parts.append(f"止损计划:{r['plan_stop']:.2f}")
+    if r["sell_reason"]:
+        parts.append(f"卖出原因:{r['sell_reason']}")
+    if r["rule_ok"]:
+        parts.append(f"符合规则:{r['rule_ok']}")
     q4 = _dict_value(r["q4_json"], "watch")
     if q4:
         parts.append(f"关注:{q4}")
-    if r["q5_score"]:
-        parts.append(f"打分:{r['q5_score']}")
     return "；".join(parts)
 
 
+def _val(row, key: str, default=None):
+    """sqlite Row / dict 安全取值（LEFT JOIN 后部分字段可能不存在）"""
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return default
+
+
 def review_map(db: Database, session_id: int) -> dict[str, str]:
-    """{日期: 复盘文本}，同一天多次保存取最新一条"""
+    """{日期: 评估文本}，同一天多次保存取最新一条"""
     rows = db.query(
         "SELECT * FROM reviews WHERE session_id=? ORDER BY trade_date, id", (session_id,))
     out: dict[str, str] = {}
@@ -98,11 +119,14 @@ def review_map(db: Database, session_id: int) -> dict[str, str]:
 
 def session_export_dir(db: Database, session_id: int,
                        root: str | Path | None = None) -> Path:
-    """导出目录：{根目录}/{代码_名称}/{当日日期}/，按标的与当前交易日分文件夹"""
+    """导出目录：{根目录}/{导出时间戳}/{代码_名称}/
+
+    每次导出都进一个新的时间文件夹，方便同一只股票多次导出互不覆盖。
+    """
     root = Path(root) if root else config.EXPORT_DIR
     row = db.query_one("SELECT symbol, cursor_date FROM sessions WHERE id=?", (session_id,))
     if row is None:
-        d = root / f"session{session_id}"
+        folder = f"session{session_id}"
     else:
         name_row = db.query_one("SELECT name FROM instruments WHERE symbol=?",
                                 (row["symbol"],))
@@ -111,23 +135,68 @@ def session_export_dir(db: Database, session_id: int,
             name = ""
         folder = f"{row['symbol']}_{name}" if name else row["symbol"]
         folder = re.sub(r'[\\/:*?"<>|]', "_", folder)
-        d = root / folder / (row["cursor_date"] or "未定日期")
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    d = root / stamp / folder
+    k = 2
+    while d.exists():                     # 同一秒内多次导出
+        d = root / f"{stamp}_{k}" / folder
+        k += 1
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
+DECISION_JOIN_SQL = """
+    SELECT d.*, f.id AS fill_id, f.side AS fill_side,
+           f.price AS fill_price, f.qty AS fill_qty
+    FROM decisions d
+    LEFT JOIN orders o ON o.decision_id = d.id
+    LEFT JOIN fills f ON f.order_id = o.id
+    WHERE d.session_id = ?
+    ORDER BY d.trade_date, d.id
+"""
+
+SIDE_TEXT = {"buy": "买入", "sell": "卖出", "observe": "观察"}
+
+
+def _closed_map(db: Database, session_id: int) -> dict[int, dict]:
+    """{卖出成交 id: 盈亏 + 最大浮亏}"""
+    row = db.query_one("SELECT symbol, adjust FROM sessions WHERE id=?", (session_id,))
+    if row is None:
+        return {}
+    bars = db.query(
+        "SELECT date, low FROM bars WHERE symbol=? AND adjust=? ORDER BY date",
+        (row["symbol"], row["adjust"]))
+    fills = db.query(
+        "SELECT * FROM fills WHERE session_id=? ORDER BY trade_date, id", (session_id,))
+    return journal.closed_trade_info(bars, fills)
+
+
 def export_decisions(db: Database, session_id: int, path: str | Path) -> int:
-    rows = db.query(
-        "SELECT * FROM decisions WHERE session_id=? ORDER BY trade_date, id", (session_id,))
+    rows = db.query(DECISION_JOIN_SQL, (session_id,))
     reviews = review_map(db, session_id)
+    closed = _closed_map(db, session_id)
     data = []
     for r in rows:
+        fill_side = _val(r, "fill_side")
+        fill_price = _val(r, "fill_price")
+        fill_qty = _val(r, "fill_qty")
+        info = closed.get(int(_val(r, "fill_id") or 0)) if fill_side == "sell" else None
         data.append([
-            r["trade_date"], r["direction"] or "", r["trend"] or "", r["tech"] or "",
-            r["fundamental"] or "", r["entry_ok"] or "", r["risk"] or "",
-            r["horizon"] or "", _tags(r["buy_tags"]), _tags(r["sell_tags"]),
+            r["trade_date"], SIDE_TEXT.get(r["direction"] or "", r["direction"] or ""),
+            r["trend"] or "",
+            f"{fill_price:.2f}" if fill_price else "",
+            f"{fill_qty:,}" if fill_qty else "",
+            f"{info['pnl']:+.2f}" if info else "",
+            r["vp_label"] or "", r["trend_stage"] or "",
+            f"{r['high_distance']:+.2f}%" if r["high_distance"] is not None else "",
+            r["ma_align"] or "", r["price_structure"] or "",
+            r["tech"] or "", r["fundamental"] or "", r["entry_ok"] or "",
+            r["risk"] or "", r["horizon"] or "",
+            _tags(r["buy_tags"]), _tags(r["sell_tags"]),
             f"{r['stop_price']:.2f}" if r["stop_price"] else "",
             f"{r['take_price']:.2f}" if r["take_price"] else "",
+            r["sell_reason"] or "",
+            f"{info['max_float_loss']:+.2f}" if info else "",
             "是" if r["is_planned"] else ("否" if r["is_planned"] is not None else ""),
             r["note"] or "", reviews.get(r["trade_date"], ""),
             r["snapshot_json"] or "", r["created_at"] or "",
@@ -135,9 +204,10 @@ def export_decisions(db: Database, session_id: int, path: str | Path) -> int:
     return _write_csv(Path(path), DECISION_HEADER, data)
 
 
-def _decision_lines(r, rev_map: dict[str, str], sep: str) -> list[str]:
+def _decision_lines(r, rev_map: dict[str, str], sep: str,
+                    trade_info: dict[int, dict] | None = None) -> list[str]:
     """单条决策的可读文本块（决策 TXT 与操作记录 TXT 共用）"""
-    side = {"buy": "买入", "sell": "卖出", "observe": "观察"}.get(r["direction"] or "", "—")
+    side = SIDE_TEXT.get(r["direction"] or "", "—")
     meta = [r["trend"] or "—"]
     if r["tech"]:
         meta.append(f"技术面 {r['tech']}")
@@ -147,6 +217,36 @@ def _decision_lines(r, rev_map: dict[str, str], sep: str) -> list[str]:
         meta.append(f"周期 {r['horizon']}")
     meta.append("按计划" if r["is_planned"] else "计划外")
     out = ["", f"{r['trade_date']}　{side}　" + " · ".join(meta)]
+
+    fill_price = _val(r, "fill_price")
+    fill_qty = _val(r, "fill_qty")
+    info = None
+    if trade_info:
+        info = trade_info.get(int(_val(r, "fill_id") or 0))
+    if fill_price:
+        line = f"  成交：{int(fill_qty or 0):,} 股 @ {fill_price:.2f}"
+        if info:
+            line += f"　盈亏 {info['pnl']:+,.2f} ({info['pnl_pct']:+.2f}%)"
+        out.append(line)
+    if info:
+        out.append(f"  持仓期间最大浮亏：{info['max_float_loss']:+,.2f} "
+                   f"({info['max_float_loss_pct']:+.2f}%)")
+
+    market: list[str] = []
+    if r["vp_label"]:
+        market.append(f"量价 {r['vp_label']}")
+    if r["trend_stage"]:
+        market.append(f"趋势 {r['trend_stage']}")
+    if r["high_distance"] is not None:
+        market.append(f"距前高 {r['high_distance']:+.2f}%")
+    if r["ma_align"]:
+        market.append(r["ma_align"])
+    if r["price_structure"]:
+        market.append(r["price_structure"])
+    if market:
+        out.append("  盘面：" + " · ".join(market))
+    if r["sell_reason"]:
+        out.append(f"  卖出原因：{r['sell_reason']}")
 
     buy_tags = _tags(r["buy_tags"])
     sell_tags = _tags(r["sell_tags"])
@@ -181,7 +281,7 @@ def _decision_lines(r, rev_map: dict[str, str], sep: str) -> list[str]:
                        f"价格 {s['order_price']:.2f}")
     rv = rev_map.get(r["trade_date"])
     if rv:
-        out.append(f"  当日复盘：{rv}")
+        out.append(f"  当日评估：{rv}")
     out.append(sep)
     return out
 
@@ -189,7 +289,7 @@ def _decision_lines(r, rev_map: dict[str, str], sep: str) -> list[str]:
 def export_decisions_txt(db: Database, session_id: int, path: str | Path) -> int:
     """把决策导出为可读的纯文本（UTF-8 BOM，记事本/vscode 直接看）
 
-    每条决策下方带出当天的复盘；文末另列完整复盘清单（含没有下单的日期）。
+    每条决策下方带出当天的评估；文末另列完整评估清单（含没有下单的日期）。
     """
     row = db.query_one(
         "SELECT symbol, adjust, start_date, end_date, cursor_date FROM sessions WHERE id=?",
@@ -200,9 +300,9 @@ def export_decisions_txt(db: Database, session_id: int, path: str | Path) -> int
     name = (name_row["name"] or "").strip() if name_row else ""
     if name and name != symbol:
         symbol = f"{symbol} {name}"
-    decisions = db.query(
-        "SELECT * FROM decisions WHERE session_id=? ORDER BY trade_date, id", (session_id,))
+    decisions = db.query(DECISION_JOIN_SQL, (session_id,))
     reviews = review_map(db, session_id)
+    trade_info = _closed_map(db, session_id)
 
     sep = "-" * 50
     out: list[str] = [
@@ -218,12 +318,12 @@ def export_decisions_txt(db: Database, session_id: int, path: str | Path) -> int
         out.append("（暂无决策记录）")
 
     for r in decisions:
-        out.extend(_decision_lines(r, reviews, sep))
+        out.extend(_decision_lines(r, reviews, sep, trade_info))
 
-    # ---- 完整复盘清单（包含没有下单的日期）----
+    # ---- 完整评估清单（包含没有下单的日期）----
     if reviews:
         out.append("")
-        out.append("每日复盘汇总")
+        out.append("每日评估汇总")
         out.append("=" * 50)
         for d in sorted(reviews):
             out.append(f"{d}　{reviews[d]}")
@@ -242,14 +342,19 @@ def export_trades(db: Database, session_id: int, path: str | Path) -> int:
         """SELECT f.*, o.order_type, o.decision_id
            FROM fills f LEFT JOIN orders o ON o.id = f.order_id
            WHERE f.session_id=? ORDER BY f.trade_date, f.id""", (session_id,))
+    closed = _closed_map(db, session_id)
     data = []
     for r in rows:
         fee = (r["commission"] or 0) + (r["stamp_tax"] or 0) + (r["transfer_fee"] or 0)
+        info = closed.get(int(r["id"] or 0)) if r["side"] == "sell" else None
         data.append([
             r["trade_date"], "买入" if r["side"] == "buy" else "卖出",
             f"{r['price']:.2f}", r["qty"], f"{r['gross']:.2f}",
             f"{r['commission']:.2f}", f"{r['stamp_tax']:.2f}", f"{r['transfer_fee']:.2f}",
-            f"{fee:.2f}", r["order_type"] or "", r["decision_id"] or "",
+            f"{fee:.2f}",
+            f"{info['pnl']:+.2f}" if info else "",
+            f"{info['max_float_loss']:+.2f}" if info else "",
+            r["order_type"] or "", r["decision_id"] or "",
         ])
     return _write_csv(Path(path), TRADE_HEADER, data)
 
@@ -261,7 +366,11 @@ def export_reviews(db: Database, session_id: int, path: str | Path) -> int:
     for r in rows:
         data.append([
             r["trade_date"], r["q1_trend"] or "", r["q2_opportunity"] or "",
-            _tags(r["q3_json"]), _tags(r["q4_json"]), r["q5_score"],
+            _tags(r["q3_json"]), r["vp_user"] or "", r["vp_program"] or "",
+            compare_vp(r["vp_user"], r["vp_program"]),
+            _tags(r["q4_json"]),
+            f"{r['plan_stop']:.2f}" if r["plan_stop"] else "",
+            r["sell_reason"] or "", r["rule_ok"] or "",
             "是" if r["skipped"] else "否",
         ])
     return _write_csv(Path(path), REVIEW_HEADER, data)
@@ -286,27 +395,43 @@ def export_session_report(db: Database, session_id: int, stats: dict,
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
-    decisions = db.query(
-        "SELECT * FROM decisions WHERE session_id=? ORDER BY trade_date, id", (session_id,))
+    decisions = db.query(DECISION_JOIN_SQL, (session_id,))
     rev_map = review_map(db, session_id)
-    dec_rows = [[r["trade_date"], r["direction"] or "", r["trend"] or "", r["tech"] or "",
-                 r["fundamental"] or "", r["entry_ok"] or "", r["risk"] or "",
-                 r["horizon"] or "", _tags(r["buy_tags"]), r["note"] or "",
-                 rev_map.get(r["trade_date"], "")]
-                for r in decisions]
+    closed = _closed_map(db, session_id)
+    dec_rows = []
+    for r in decisions:
+        fill_side = _val(r, "fill_side")
+        info = closed.get(int(_val(r, "fill_id") or 0)) if fill_side == "sell" else None
+        dec_rows.append([
+            r["trade_date"], SIDE_TEXT.get(r["direction"] or "", r["direction"] or ""),
+            f"{_val(r, 'fill_price'):.2f}" if _val(r, "fill_price") else "",
+            f"{info['pnl']:+.2f}" if info else "",
+            r["vp_label"] or "", r["trend_stage"] or "", r["ma_align"] or "",
+            r["price_structure"] or "", r["risk"] or "",
+            _tags(r["buy_tags"]), r["note"] or "", rev_map.get(r["trade_date"], ""),
+        ])
 
     fills = db.query(
         """SELECT f.*, o.order_type FROM fills f LEFT JOIN orders o ON o.id=f.order_id
            WHERE f.session_id=? ORDER BY f.trade_date, f.id""", (session_id,))
-    trade_rows = [[f["trade_date"], "买入" if f["side"] == "buy" else "卖出",
-                   f"{f['price']:.2f}", f["qty"], f"{f['gross']:.2f}",
-                   f"{(f['commission']+f['stamp_tax']+f['transfer_fee']):.2f}",
-                   f["order_type"] or ""] for f in fills]
+    trade_rows = []
+    for f in fills:
+        info = closed.get(int(f["id"] or 0)) if f["side"] == "sell" else None
+        trade_rows.append([
+            f["trade_date"], "买入" if f["side"] == "buy" else "卖出",
+            f"{f['price']:.2f}", f["qty"], f"{f['gross']:.2f}",
+            f"{(f['commission']+f['stamp_tax']+f['transfer_fee']):.2f}",
+            f"{info['pnl']:+.2f}" if info else "",
+            f"{info['max_float_loss']:+.2f}" if info else "",
+            f["order_type"] or "",
+        ])
 
     reviews = db.query("SELECT * FROM reviews WHERE session_id=? ORDER BY trade_date",
                        (session_id,))
     rev_rows = [[r["trade_date"], r["q1_trend"] or "", r["q2_opportunity"] or "",
-                 _tags(r["q3_json"]), _tags(r["q4_json"]), r["q5_score"]] for r in reviews]
+                 _tags(r["q3_json"]), r["vp_user"] or "", r["vp_program"] or "",
+                 compare_vp(r["vp_user"], r["vp_program"]),
+                 _tags(r["q4_json"]), r["rule_ok"] or ""] for r in reviews]
 
     pf = stats.get("profit_factor", 0)
     name_row = db.query_one("SELECT name FROM instruments WHERE symbol=?", (row["symbol"],))
@@ -340,16 +465,19 @@ def export_session_report(db: Database, session_id: int, stats: dict,
         "",
         "## 2. 交易决策记录",
         "",
-        _md_table(["日期", "方向", "趋势", "技术面", "基本面", "适合入场", "风险",
-                   "预期周期", "买入理由", "备注", "当日复盘"], dec_rows),
+        _md_table(["日期", "方向", "成交价", "盈亏", "量价(程序)", "趋势阶段",
+                   "均线排列", "价格结构", "风险", "买入理由", "备注", "当日评估"],
+                  dec_rows),
         "",
         "## 3. 成交明细",
         "",
-        _md_table(["日期", "方向", "成交价", "数量", "成交额", "费用", "类型"], trade_rows),
+        _md_table(["日期", "方向", "成交价", "数量", "成交额", "费用",
+                   "盈亏", "最大浮亏", "类型"], trade_rows),
         "",
-        "## 4. 每日复盘",
+        "## 4. 每日评估",
         "",
-        _md_table(["日期", "走势", "机会", "操作性质", "明日关注", "打分"], rev_rows),
+        _md_table(["日期", "走势", "机会", "操作性质", "我的量价", "程序量价",
+                   "对照", "明日关注", "符合规则"], rev_rows),
         "",
         "---",
         "",
@@ -362,9 +490,9 @@ def export_session_report(db: Database, session_id: int, stats: dict,
 
 def export_operations_txt(db: Database, session_id: int, stats: dict,
                           path: str | Path) -> Path:
-    """一局训练的全部操作记录（概览 + 决策含复盘 + 成交 + 复盘汇总）
+    """一局训练的全部操作记录（概览 + 决策含评估 + 成交 + 评估汇总）
 
-    日常只需要这一个导出：决策日志和复盘内容都在里面。
+    日常只需要这一个导出：决策日志和评估内容都在里面。
     """
     row = db.query_one("SELECT * FROM sessions WHERE id=?", (session_id,))
     if row is None:
@@ -375,12 +503,12 @@ def export_operations_txt(db: Database, session_id: int, stats: dict,
         stock_name = ""
     display = f"{row['symbol']} {stock_name}".strip()
 
-    decisions = db.query(
-        "SELECT * FROM decisions WHERE session_id=? ORDER BY trade_date, id", (session_id,))
+    decisions = db.query(DECISION_JOIN_SQL, (session_id,))
     fills = db.query(
         """SELECT f.*, o.order_type FROM fills f LEFT JOIN orders o ON o.id=f.order_id
            WHERE f.session_id=? ORDER BY f.trade_date, f.id""", (session_id,))
     rev_map = review_map(db, session_id)
+    closed = _closed_map(db, session_id)
 
     big = "=" * 60
     sub = "-" * 60
@@ -403,33 +531,37 @@ def export_operations_txt(db: Database, session_id: int, stats: dict,
         f"最大回撤 {stats.get('max_drawdown', 0):.2f}%",
         big,
         "",
-        "一、交易决策（含当日复盘）",
+        "一、交易决策（含当日评估）",
         sub,
     ]
     if not decisions:
         out.append("（暂无决策记录）")
     for r in decisions:
-        out.extend(_decision_lines(r, rev_map, sub))
+        out.extend(_decision_lines(r, rev_map, sub, closed))
 
     out += ["", big, "", "二、成交明细", sub,
-            "日期 | 方向 | 成交价 | 数量 | 成交额 | 费用 | 类型"]
+            "日期 | 方向 | 成交价 | 数量 | 成交额 | 费用 | 盈亏 | 最大浮亏 | 类型"]
     for f in fills:
         fee = (f["commission"] or 0) + (f["stamp_tax"] or 0) + (f["transfer_fee"] or 0)
+        info = closed.get(int(f["id"] or 0)) if f["side"] == "sell" else None
+        pnl = f"{info['pnl']:+,.2f}" if info else "—"
+        mfl = f"{info['max_float_loss']:+,.2f}" if info else "—"
         out.append(f"{f['trade_date']} | {'买入' if f['side'] == 'buy' else '卖出'} | "
                    f"{f['price']:.2f} | {f['qty']:,} | {f['gross']:,.2f} | {fee:,.2f} | "
+                   f"{pnl} | {mfl} | "
                    f"{'限价' if f['order_type'] == 'limit' else '市价'}")
     if not fills:
         out.append("（暂无成交）")
 
-    out += ["", big, "", "三、每日复盘", sub]
+    out += ["", big, "", "三、每日评估", sub]
     if rev_map:
         for d in sorted(rev_map):
             out.append(f"{d}　{rev_map[d]}")
     else:
-        out.append("（暂无复盘）")
+        out.append("（暂无评估）")
 
     out += ["", big, "",
-            "说明：决策在每次下单时自动记录；复盘在底部「每日复盘」保存，"
+            "说明：决策在每次下单时自动记录；评估在底部「当前评估」保存（保存后才能买入），"
             "进入新交易日后表单会自动归位为「没有机会 / 无操作」。"]
 
     path = Path(path)
@@ -440,7 +572,7 @@ def export_operations_txt(db: Database, session_id: int, stats: dict,
 
 
 def export_all(db: Database, session_id: int, outdir: str | Path, stats: dict) -> list[Path]:
-    """全部导出到「{outdir}/{代码_名称}/{当日日期}/」子文件夹"""
+    """全部导出到「{outdir}/{导出时间戳}/{代码_名称}/」子文件夹"""
     outdir = session_export_dir(db, session_id, outdir)
     row = db.query_one("SELECT symbol, start_date FROM sessions WHERE id=?", (session_id,))
     tag = f"{row['symbol']}_{row['start_date']}_s{session_id}" if row else f"s{session_id}"
@@ -453,7 +585,7 @@ def export_all(db: Database, session_id: int, outdir: str | Path, stats: dict) -
     p_dec = outdir / f"{tag}_决策.csv"
     p_txt = outdir / f"{tag}_决策.txt"
     p_trd = outdir / f"{tag}_成交.csv"
-    p_rev = outdir / f"{tag}_复盘.csv"
+    p_rev = outdir / f"{tag}_评估.csv"
     p_rep = outdir / f"{tag}_报告.md"
     export_decisions(db, session_id, p_dec)
     export_decisions_txt(db, session_id, p_txt)

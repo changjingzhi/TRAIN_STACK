@@ -10,10 +10,12 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from .. import APP_TITLE, config
 from ..db import Database
 from ..domain import account
+from ..domain.market_context import compare_vp
 from ..exporter import export_operations_txt, session_export_dir
 from ..importer import import_csv
 from ..service import TradingService
 from .chart import ChartPanel
+from .data_manager_dialog import DataManagerDialog
 from .knowledge_dialog import KnowledgeDialog
 from .panels import ReviewPanel, TablePanel
 from .records_dialog import RecordsDialog
@@ -22,7 +24,18 @@ from .theme import DARK_QSS, dark_titlebar
 from .tradebar import TradeBar
 
 # 默认布局版本：改动默认面板尺寸/面板集合时 +1，使旧的状态缓存失效一次
-LAYOUT_VERSION = 3
+LAYOUT_VERSION = 4
+
+
+def _json_key(raw, key: str) -> str:
+    """从 q3_json/q4_json 这类字段里取一个键值，兼容旧数据"""
+    if not raw:
+        return ""
+    try:
+        v = json.loads(raw)
+    except (TypeError, ValueError):
+        return str(raw)
+    return str(v.get(key) or "") if isinstance(v, dict) else str(raw)
 
 
 # ------------------------------------------------------------------ 新建会话
@@ -73,14 +86,18 @@ class NewSessionDialog(QtWidgets.QDialog):
                                    s["symbol"])
         lay.addRow("标的", self.cb_symbol)
 
-        self.ed_start = QtWidgets.QLineEdit()
-        self.ed_end = QtWidgets.QLineEdit()
-        if self._symbols:
-            self.ed_start.setText(self._symbols[0]["d0"])
-            self.ed_end.setText(self._symbols[0]["d1"])
+        self.ed_start = QtWidgets.QDateEdit()
+        self.ed_start.setCalendarPopup(True)
+        self.ed_start.setDisplayFormat("yyyy-MM-dd")
+        self.ed_start.setToolTip("点击右侧日历图标选择开始日期")
+        self.ed_end = QtWidgets.QDateEdit()
+        self.ed_end.setCalendarPopup(True)
+        self.ed_end.setDisplayFormat("yyyy-MM-dd")
+        self.ed_end.setToolTip("点击右侧日历图标选择结束日期")
         self.cb_symbol.currentIndexChanged.connect(self._sync_range)
         lay.addRow("开始日期", self.ed_start)
         lay.addRow("结束日期", self.ed_end)
+        self._sync_range()
 
         self.sp_cash = QtWidgets.QDoubleSpinBox()
         self.sp_cash.setRange(1000, 1e9)
@@ -125,10 +142,26 @@ class NewSessionDialog(QtWidgets.QDialog):
         self.cb_months.setEnabled(random_mode)
 
     def _sync_range(self) -> None:
+        """切换标的后把日期范围限定在该标的已有行情内"""
         i = self.cb_symbol.currentIndex()
-        if 0 <= i < len(self._symbols):
-            self.ed_start.setText(self._symbols[i]["d0"])
-            self.ed_end.setText(self._symbols[i]["d1"])
+        if not (0 <= i < len(self._symbols)):
+            return
+        s = self._symbols[i]
+        d0 = QtCore.QDate.fromString(s["d0"], "yyyy-MM-dd")
+        d1 = QtCore.QDate.fromString(s["d1"], "yyyy-MM-dd")
+        if not d0.isValid() or not d1.isValid():
+            return
+        for ed, value in ((self.ed_start, d0), (self.ed_end, d1)):
+            ed.blockSignals(True)
+            ed.setDateRange(d0, d1)
+            ed.setDate(value)
+            ed.blockSignals(False)
+
+    def accept(self) -> None:
+        if self.cb_mode.currentData() == "manual" and self.ed_end.date() <= self.ed_start.date():
+            QtWidgets.QMessageBox.warning(self, "日期无效", "结束日期必须晚于开始日期。")
+            return
+        super().accept()
 
     def values(self) -> dict:
         return {
@@ -136,8 +169,8 @@ class NewSessionDialog(QtWidgets.QDialog):
             "warmup": int(self.cb_warmup.currentData()),
             "min_days": int(self.cb_months.currentData()) * 21,
             "symbol": self.cb_symbol.currentData(),
-            "start_date": self.ed_start.text().strip() or None,
-            "end_date": self.ed_end.text().strip() or None,
+            "start_date": self.ed_start.date().toString("yyyy-MM-dd"),
+            "end_date": self.ed_end.date().toString("yyyy-MM-dd"),
             "initial_cash": self.sp_cash.value(),
             "fill_model": self.cb_fill.currentData(),
         }
@@ -157,6 +190,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._pending_advance = False
         self._records: dict[str, RecordsDialog] = {}
         self._knowledge: KnowledgeDialog | None = None
+        self._data_manager: DataManagerDialog | None = None
 
         self.setWindowTitle(f"{APP_TITLE}  v{__import__('quant_train').__version__}")
         self.resize(1240, 700)
@@ -229,12 +263,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.dock_pos = self._dock("持仓", self.positions_table, "dock_pos",
                                    QtCore.Qt.DockWidgetArea.LeftDockWidgetArea)
-        self.dock_review = self._dock("每日复盘", self.review_panel, "dock_review",
+        self.dock_review = self._dock("当前评估", self.review_panel, "dock_review",
                                       QtCore.Qt.DockWidgetArea.BottomDockWidgetArea)
 
-        # 左栏只留持仓（250），底部只留每日复盘（高度刚好放下表单），其余全给 K 线图
+        # 左栏只留持仓（250），底部只留当前评估（高度刚好放下表单），其余全给 K 线图
         self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
-        self.resizeDocks([self.dock_review], [122], QtCore.Qt.Orientation.Vertical)
+        self.resizeDocks([self.dock_review], [196], QtCore.Qt.Orientation.Vertical)
         self.setMinimumSize(1024, 600)
 
     def _build_actions(self) -> None:
@@ -251,10 +285,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         bar.addAction(act("交易记录", lambda: self.open_records("trades"),
                           "打开交易记录窗口"))
-        bar.addAction(act("复盘记录", lambda: self.open_records("reviews"),
-                          "打开复盘记录窗口"))
+        bar.addAction(act("评估记录", lambda: self.open_records("reviews"),
+                          "打开评估记录窗口"))
         bar.addAction(act("决策日志", lambda: self.open_records("decisions"),
-                          "打开决策日志窗口"))
+                          "打开决策日志窗口（含成交价与盈亏）"))
         bar.addAction(act("量价知识", self.open_knowledge,
                           "复习量价关系：12 种典型形态与优先级"))
         bar.addSeparator()
@@ -262,6 +296,8 @@ class MainWindow(QtWidgets.QMainWindow):
         bar.addAction(act("新建训练", self.on_new_session))
         bar.addAction(act("随机训练", self.on_random_session))
         bar.addAction(act("导入 CSV", self.on_import))
+        bar.addAction(act("管理数据", self.open_data_manager,
+                          "查看 / 删除已导入的行情数据"))
         bar.addSeparator()
         bar.addAction(act("刷新", lambda: self.refresh_all(rebuild_chart=True)))
 
@@ -276,6 +312,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m_file.addAction(act("新建训练…", self.on_new_session))
         m_file.addAction(act("随机训练…", self.on_random_session))
         m_file.addAction(act("导入 CSV…", self.on_import))
+        m_file.addAction(act("管理导入数据…", self.open_data_manager))
         m_file.addSeparator()
         m_file.addAction(act("导出操作记录（TXT）", self.on_export_txt))
         m_file.addAction(act("打开导出目录", lambda: QtGui.QDesktopServices.openUrl(
@@ -290,7 +327,7 @@ class MainWindow(QtWidgets.QMainWindow):
             m_view.addAction(d.toggleViewAction())
         m_view.addSeparator()
         m_view.addAction(act("交易记录…", lambda: self.open_records("trades")))
-        m_view.addAction(act("复盘记录…", lambda: self.open_records("reviews")))
+        m_view.addAction(act("评估记录…", lambda: self.open_records("reviews")))
         m_view.addAction(act("决策日志…", lambda: self.open_records("decisions")))
         m_view.addAction(act("量价知识…", self.open_knowledge))
         m_view.addSeparator()
@@ -350,7 +387,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def refresh_all(self, rebuild_chart: bool = True) -> None:
         st = self.svc.state()
         stats = self.svc.stats()
-        self.trade_bar.update_state(st, stats)
+        # 买入前置条件：当天已完成「当前评估」
+        assessed = bool(st is not None and self.svc.has_review(st.cursor_date))
+        self.trade_bar.update_state(st, stats, assessed=assessed)
         self._refresh_positions(st)
         self._refresh_trades()
         self._refresh_reviews()
@@ -359,6 +398,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if st is None:
             self.chart_panel.set_series([])
             self.chart_panel.set_pnl(0.0, 0.0)
+            self.review_panel.set_context(None)
             self.status_label.setText("尚未创建训练：点击「新建训练」或先「导入 CSV」")
             return
 
@@ -376,6 +416,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.chart_panel.set_pnl(pnl, pnl_pct, holding=st.qty > 0,
                                  qty=st.qty, cost=st.avg_cost)
         self.review_panel.set_date(st.cursor_date)
+        self.review_panel.set_context(self.svc.market_context())
         chg = ((st.bar.close / st.bar.preclose - 1) * 100) if st.bar.preclose else 0.0
         title_name = f" {st.name}" if st.name else ""
         self.setWindowTitle(
@@ -454,6 +495,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.positions_table.set_rows([])
             return
         sym_text = f"{st.symbol} {st.name}".strip() if st.name else st.symbol
+        risk = self.svc.holding_risk()
+        mfl = "—"
+        if st.qty > 0 and risk:
+            mfl = f"{risk['max_float_loss']:+,.2f} ({risk['max_float_loss_pct']:+.2f}%)"
         rows = [
             ["标的", sym_text],
             ["持仓数量", f"{st.qty:,}"],
@@ -463,6 +508,7 @@ class MainWindow(QtWidgets.QMainWindow):
             ["现价", f"{st.bar.close:.2f}"],
             ["市值", f"{st.market_value:,.2f}"],
             ["浮动盈亏", f"{st.float_pnl:+,.2f}"],
+            ["最大浮亏", mfl],
             ["可用资金", f"{st.cash:,.2f}"],
             ["已实现盈亏", f"{st.realized_pnl:+,.2f}"],
         ]
@@ -470,11 +516,17 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _refresh_trades(self) -> None:
         rows, colors = [], {}
+        closed = self.svc.closed_trade_info()
         for i, f in enumerate(self.svc.trade_history(limit=200)):
+            pnl = closed.get(int(f["id"] or 0))
+            pnl_text = "—"
+            if f["side"] == "sell" and pnl:
+                pnl_text = f"{pnl['pnl']:+,.2f} ({pnl['pnl_pct']:+.2f}%)"
             rows.append([
                 f["trade_date"], "买入" if f["side"] == "buy" else "卖出",
                 f"{f['price']:.2f}", f"{f['qty']:,}", f"{f['gross']:,.2f}",
                 f"{(f['commission'] + f['stamp_tax'] + f['transfer_fee']):,.2f}",
+                pnl_text,
                 "限价" if f.get("order_type") == "limit" else "市价",
             ])
             colors[i] = "#f6465d" if f["side"] == "buy" else "#0ecb81"
@@ -490,22 +542,58 @@ class MainWindow(QtWidgets.QMainWindow):
             "SELECT * FROM reviews WHERE session_id=? ORDER BY trade_date DESC LIMIT 200", (sid,))
         out = []
         for r in rows:
-            out.append([r["trade_date"], r["q1_trend"], r["q2_opportunity"],
-                        "跳过" if r["skipped"] else r["q3_json"] or "", f"{r['q5_score']} 分"])
+            nature = "跳过" if r["skipped"] else _json_key(r["q3_json"], "type")
+            out.append([
+                r["trade_date"], r["q1_trend"] or "", r["q2_opportunity"] or "",
+                nature, r["vp_user"] or "", r["vp_program"] or "",
+                compare_vp(r["vp_user"], r["vp_program"]),
+                _json_key(r["q4_json"], "watch"), r["rule_ok"] or "",
+            ])
         dlg = self._records.get("reviews")
         if dlg is not None:
             dlg.set_rows(out)
 
     def _refresh_decisions(self) -> None:
+        sid = self.svc.current_session_id()
+        if sid is None:
+            return
+        closed = self.svc.closed_trade_info()
+        rows = self.db.query(
+            """SELECT d.*, f.id AS fill_id, f.side AS fill_side,
+                      f.price AS fill_price, f.qty AS fill_qty
+               FROM decisions d
+               LEFT JOIN orders o ON o.decision_id = d.id
+               LEFT JOIN fills f ON f.order_id = o.id
+               WHERE d.session_id=?
+               ORDER BY d.trade_date DESC, d.id DESC LIMIT 300""", (sid,))
         out = []
-        for d in self.svc.decisions(limit=200):
+        for d in rows:
             try:
                 tags = json.loads(d["buy_tags"] or "[]")
             except ValueError:
                 tags = []
-            out.append([d["trade_date"], d["direction"] or "", d["trend"] or "",
-                        d["tech"] or "", d["fundamental"] or "", d["risk"] or "",
-                        d["horizon"] or "", "、".join(tags)])
+            try:
+                tags += json.loads(d["sell_tags"] or "[]")
+            except ValueError:
+                pass
+            price = f"{d['fill_price']:.2f}" if d["fill_price"] else ""
+            qty = f"{d['fill_qty']:,}" if d["fill_qty"] else ""
+            pnl_text = ""
+            if d["fill_side"] == "sell":
+                info = closed.get(int(d["fill_id"] or 0))
+                if info:
+                    pnl_text = f"{info['pnl']:+,.2f}"
+            planned = "—" if d["is_planned"] is None else ("是" if d["is_planned"] else "否")
+            out.append([
+                d["trade_date"],
+                {"buy": "买入", "sell": "卖出", "observe": "观察"}.get(
+                    d["direction"] or "", d["direction"] or ""),
+                price, qty, pnl_text,
+                d["vp_label"] or d["trend"] or "", d["trend_stage"] or "",
+                d["ma_align"] or "", d["risk"] or "", d["horizon"] or "",
+                f"{d['stop_price']:.2f}" if d["stop_price"] else "", planned,
+                "、".join(tags),
+            ])
         dlg = self._records.get("decisions")
         if dlg is not None:
             dlg.set_rows(out)
@@ -572,13 +660,18 @@ class MainWindow(QtWidgets.QMainWindow):
         st = self.svc.state()
         if st is None:
             return
+        # 训练规则：每天先完成「当前评估」，才允许买入
+        if side == "buy" and not self.svc.has_review(st.cursor_date):
+            self.trade_bar.set_hint("请先在「当前评估」完成并保存今日评估，之后才能买入", False)
+            self.review_panel.cb_vp.setFocus()
+            return
         result, order_id = self.svc.place_order(
             side, qty, order_type="market", decision=self._signal_decision(side, st))
         if result.ok:
             self.trade_bar.set_hint(
                 f"{'买入' if side == 'buy' else '卖出'}成交 {result.qty:,} 股 "
                 f"@ {result.price:.2f}　费用 {result.fees.total:,.2f}", True)
-            # 复盘表单跟着操作走（买入 → 有-已做 / 计划内执行）
+            # 评估表单跟着操作走（买入 → 有-已做 / 计划内执行）
             self.review_panel.on_trade(side)
         else:
             self.trade_bar.set_hint(f"未成交：{result.reason}", False)
@@ -613,6 +706,10 @@ class MainWindow(QtWidgets.QMainWindow):
         snap = sig.to_dict()
         snap.update({"order_date": st.cursor_date, "order_price": st.bar.close,
                      "cash": st.cash, "qty": st.qty, "avg_cost": st.avg_cost})
+        ctx = self.svc.market_context()
+        review = self.svc.review_for(st.cursor_date)
+        if ctx is not None:
+            snap["market"] = ctx.to_dict()
         payload = {
             "direction": side,
             "trend": sig.zone_text,
@@ -627,23 +724,37 @@ class MainWindow(QtWidgets.QMainWindow):
             "horizon": "1-3日",
             "is_planned": 1,
             "snapshot_json": snap,
+            "vp_label": ctx.vp_label if ctx else None,
+            "trend_stage": ctx.trend_stage if ctx else None,
+            "high_distance": ctx.high_distance_pct if ctx else None,
+            "ma_align": ctx.ma_align if ctx else None,
+            "price_structure": ctx.price_structure if ctx else None,
+            "sell_reason": (review.get("sell_reason") if side == "sell" and review else None),
         }
+        if side == "buy" and review:
+            if review.get("plan_stop"):
+                payload["stop_price"] = review.get("plan_stop")
+            if review.get("rule_ok") == "否":
+                payload["is_planned"] = 0
         payload["buy_tags" if side == "buy" else "sell_tags"] = tags
         return payload
 
     # ------------------------------------------------------------ 记录窗口
     def open_records(self, kind: str) -> "RecordsDialog | None":
-        """左上角按钮：非模态弹窗查看交易记录 / 复盘记录 / 决策日志"""
+        """左上角按钮：非模态弹窗查看交易记录 / 评估记录 / 决策日志"""
         spec = {
             "trades": ("交易记录",
-                       ["日期", "方向", "价格", "数量", "成交额", "费用", "类型"],
-                       [86, 44, 62, 62, 88, 62, 52], self._refresh_trades),
-            "reviews": ("复盘记录",
-                        ["日期", "走势", "机会", "性质", "打分"],
-                        [86, 70, 84, 76, 50], self._refresh_reviews),
+                       ["日期", "方向", "价格", "数量", "成交额", "费用", "盈亏", "类型"],
+                       [82, 42, 58, 56, 84, 60, 96, 50], self._refresh_trades),
+            "reviews": ("评估记录",
+                        ["日期", "走势", "机会", "性质", "量价(我)", "量价(程序)",
+                         "对照", "关注", "规则"],
+                        [82, 60, 84, 72, 108, 108, 56, 110, 40], self._refresh_reviews),
             "decisions": ("决策日志",
-                          ["日期", "方向", "趋势", "技术", "基本面", "风险", "周期", "理由"],
-                          [86, 44, 46, 44, 56, 44, 58, 160], self._refresh_decisions),
+                          ["日期", "方向", "价格", "数量", "盈亏", "量价(程序)",
+                           "趋势阶段", "均线", "风险", "周期", "止损", "规则", "理由"],
+                          [82, 42, 56, 56, 72, 106, 78, 78, 38, 52, 54, 42, 150],
+                          self._refresh_decisions),
         }
         if kind not in spec:
             return None
@@ -657,6 +768,20 @@ class MainWindow(QtWidgets.QMainWindow):
         dlg.raise_()
         dlg.activateWindow()
         return dlg
+
+    def open_data_manager(self) -> None:
+        """管理已导入数据：查看每只标的的条数与区间，可删除"""
+        if self._data_manager is None:
+            self._data_manager = DataManagerDialog(self.svc, self)
+            self._data_manager.data_changed.connect(self._on_data_changed)
+        self._data_manager.refresh()
+        self._data_manager.show()
+        self._data_manager.raise_()
+        self._data_manager.activateWindow()
+
+    def _on_data_changed(self) -> None:
+        self._ensure_session()
+        self.refresh_all(rebuild_chart=True)
 
     def open_knowledge(self) -> None:
         """「量价知识」按钮：打开量价关系速查弹窗（复习用，可一边看 K 线一边翻）"""
@@ -691,14 +816,24 @@ class MainWindow(QtWidgets.QMainWindow):
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(target)))
 
     def on_save_review(self) -> None:
+        """保存「当前评估」：写入我的量价判断 + 程序判断对照，并解锁当日买入"""
         st = self.svc.state()
         if st is None:
             return
-        rid = self.svc.save_review(self.review_panel.payload(),
+        payload = self.review_panel.payload()
+        ctx = self.svc.market_context()
+        if ctx is not None:
+            payload["vp_program"] = ctx.vp_label
+            payload["ctx_json"] = json.dumps(ctx.to_dict(), ensure_ascii=False)
+        rid = self.svc.save_review(payload,
                                    session_id=st.session_id,
                                    trade_date=st.cursor_date)
-        self.review_panel.lbl_saved.setText(f"已保存复盘 #{rid}（{st.cursor_date}）")
+        cmp_text = compare_vp(payload.get("vp_user"), payload.get("vp_program") or "")
+        self.review_panel.show_compare(cmp_text, payload.get("vp_program") or "")
+        self.review_panel.lbl_saved.setText(f"已保存当前评估 #{rid}（{st.cursor_date}）")
         self._refresh_reviews()
+        # 解锁买入 + 刷新持仓最大浮亏等派生信息
+        self.refresh_all(rebuild_chart=False)
 
     def on_next_day(self) -> None:
         """不弹窗：点击后开始计时，倒计时结束自动进入下一天"""
@@ -806,11 +941,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.move(max(avail.left(), 0) + 8, max(avail.top(), 0) + 8)
 
     def _apply_default_sizes(self) -> None:
-        """默认布局尺寸：左栏 250，底部复盘区 88，其余空间给 K 线"""
+        """默认布局尺寸：左栏 250，底部当前评估 196，其余空间给 K 线"""
         self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
         bottom = [self.dock_review] if self.dock_review.isVisible() else []
         if bottom:
-            self.resizeDocks(bottom[:1], [88], QtCore.Qt.Orientation.Vertical)
+            self.resizeDocks(bottom[:1], [196], QtCore.Qt.Orientation.Vertical)
 
     def _restore_layout(self) -> None:
         s = self._settings()
@@ -865,7 +1000,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, d)
             d.show()
         self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
-        self.resizeDocks([self.dock_review], [122], QtCore.Qt.Orientation.Vertical)
+        self.resizeDocks([self.dock_review], [196], QtCore.Qt.Orientation.Vertical)
         self.status_label.setText("已恢复默认布局")
 
     def on_settings(self) -> None:

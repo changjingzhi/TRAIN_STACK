@@ -64,9 +64,21 @@ QPushButton#flat { background: #2a3240; }
 QPushButton#next { background: #1f6feb; border-color: #3b82f6; font-weight: 600; padding: 8px 16px; }
 QPushButton#next:disabled { background: #1a2331; border-color: #232a33; color: #5b6675; }
 QPushButton:checked { background: #1f6feb; border-color: #3b82f6; }
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {
+QLineEdit, QDateEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {
     background: #0d1218; border: 1px solid #2b3543; border-radius: 3px;
     padding: 3px 6px; selection-background-color: #1f6feb;
+}
+QDateEdit::drop-down {
+    width: 18px; border-left: 1px solid #2b3543; background: #151a21;
+}
+QCalendarWidget QWidget#qt_calendar_navigationbar { background: #151a21; }
+QCalendarWidget QToolButton {
+    background: transparent; color: #eaecef; padding: 3px 6px;
+}
+QCalendarWidget QToolButton:hover { background: #253040; }
+QCalendarWidget QAbstractItemView {
+    background: #0d1218; color: #eaecef;
+    selection-background-color: #1f6feb; selection-color: #ffffff;
 }
 QComboBox QAbstractItemView { background: #10151b; border: 1px solid #2b3543; }
 QTableWidget, QTableView {

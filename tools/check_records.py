@@ -70,8 +70,12 @@ def main() -> int:
     win.show()
     app.processEvents()
 
-    # 造一笔成交 + 一条复盘
+    # 先保存当日评估（新规则：不评估不能买入），再买入
+    win.on_save_review()
+    app.processEvents()
     win.on_next_day()
+    app.processEvents()
+    win.on_save_review()
     app.processEvents()
     win.on_order("buy", 1000)
     app.processEvents()
@@ -80,7 +84,7 @@ def main() -> int:
     win.on_save_review()
     app.processEvents()
 
-    for kind, label in (("trades", "交易记录"), ("reviews", "复盘记录"), ("decisions", "决策日志")):
+    for kind, label in (("trades", "交易记录"), ("reviews", "评估记录"), ("decisions", "决策日志")):
         dlg = win.open_records(kind)
         app.processEvents()
         check(f"{label} 窗口已创建", dlg is not None)

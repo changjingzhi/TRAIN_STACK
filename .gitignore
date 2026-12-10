@@ -25,6 +25,7 @@ stock_downloader/out/
 stock_downloader/out_sh/
 stock_downloader/test_out/
 stock_downloader.zip
+/out_sh_*.zip
 /out/
 
 # 参考素材（原软件安装包与截图，版权归原作者，不入库）

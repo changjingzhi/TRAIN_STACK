@@ -14,7 +14,7 @@ from datetime import datetime
 from .config import (DEFAULT_FEE, DEFAULT_FILL_MODEL, FILL_MODEL_CLOSE,
                      FILL_MODEL_NEXT_OPEN, FeeConfig)
 from .db import Database
-from .domain import account
+from .domain import account, journal, market_context
 from .domain.matcher import Bar, MatchResult, OrderRequest, match
 from .domain.rules import (check_lot, max_buyable_qty, price_limits, round_money,
                            round_price)
@@ -104,6 +104,47 @@ class TradingService:
 
     def invalidate_cache(self) -> None:
         self._bars_cache.clear()
+
+    # ------------------------------------------------------------ 数据管理
+    def symbol_overview(self) -> list[dict]:
+        """已导入数据概览：代码 / 名称 / K 线数 / 区间 / 训练局数 / 导入批次"""
+        rows = self.db.query(
+            """SELECT b.symbol AS symbol, COALESCE(i.name, '') AS name,
+                      COUNT(*) AS n, MIN(b.date) AS d0, MAX(b.date) AS d1,
+                      GROUP_CONCAT(DISTINCT b.adjust) AS adjusts,
+                      (SELECT COUNT(*) FROM sessions s WHERE s.symbol = b.symbol) AS sessions,
+                      (SELECT COUNT(*) FROM import_batches ib
+                        WHERE ib.symbol = b.symbol) AS batches
+               FROM bars b LEFT JOIN instruments i ON i.symbol = b.symbol
+               GROUP BY b.symbol ORDER BY b.symbol""")
+        return [dict(r) for r in rows]
+
+    def delete_symbol(self, symbol: str) -> dict:
+        """删除一只标的的全部行情与关联训练记录（不可恢复）"""
+        sids = [int(r["id"]) for r in self.db.query(
+            "SELECT id FROM sessions WHERE symbol=?", (symbol,))]
+        n_bars = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM bars WHERE symbol=?", (symbol,))["n"]
+        with self.db.tx() as conn:
+            for sid in sids:
+                for table in ("orders", "fills", "decisions", "reviews",
+                              "equity_snapshots", "cash_ledger", "day_gates",
+                              "positions"):
+                    conn.execute(f"DELETE FROM {table} WHERE session_id=?", (sid,))
+                conn.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            conn.execute("DELETE FROM bars WHERE symbol=?", (symbol,))
+            conn.execute("DELETE FROM instruments WHERE symbol=?", (symbol,))
+            conn.execute("DELETE FROM import_batches WHERE symbol=?", (symbol,))
+        cur = self.db.kv_get("current_session")
+        if cur in sids:
+            self.db.kv_set("current_session", None)
+        self.invalidate_cache()
+        return {"symbol": symbol, "bars": int(n_bars), "sessions": len(sids)}
+
+    def import_batches(self, limit: int = 200) -> list[dict]:
+        rows = self.db.query(
+            """SELECT * FROM import_batches ORDER BY id DESC LIMIT ?""", (limit,))
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------ 会话
     def create_session(self, symbol: str, *, start_date: str | None = None,
@@ -263,6 +304,30 @@ class TradingService:
         """当前 K 线序列的 MACD 信号（仅用已揭示数据）"""
         return evaluate_signal(self.visible_bars())
 
+    def market_context(self):
+        """当前交易日的量价状态 / 趋势阶段 / 均线排列 / 价格结构（程序侧）"""
+        return market_context.analyze(self.visible_bars())
+
+    def has_review(self, trade_date: str | None = None,
+                   sid: int | None = None) -> bool:
+        """当天是否已完成「当前评估」（买入的前置条件）"""
+        row = self._session_row(sid)
+        if row is None:
+            return False
+        date = trade_date or row["cursor_date"]
+        return self.db.query_one(
+            "SELECT 1 FROM reviews WHERE session_id=? AND trade_date=? LIMIT 1",
+            (row["id"], date)) is not None
+
+    def review_for(self, trade_date: str, sid: int | None = None) -> dict | None:
+        row = self._session_row(sid)
+        if row is None:
+            return None
+        r = self.db.query_one(
+            "SELECT * FROM reviews WHERE session_id=? AND trade_date=? "
+            "ORDER BY id DESC LIMIT 1", (row["id"], trade_date))
+        return dict(r) if r else None
+
     # ------------------------------------------------------------ 下单
     def place_order(self, side: str, qty: int, *, order_type: str = "market",
                     limit_price: float | None = None,
@@ -333,7 +398,8 @@ class TradingService:
     def save_decision(self, payload: dict, *, session_id: int, trade_date: str) -> int:
         cols = ("direction", "trend", "tech", "fundamental", "entry_ok", "buy_tags",
                 "sell_tags", "risk", "horizon", "stop_price", "take_price", "note",
-                "is_planned", "snapshot_json")
+                "is_planned", "snapshot_json", "vp_label", "trend_stage",
+                "high_distance", "ma_align", "price_structure", "sell_reason")
         vals = []
         for c in cols:
             v = payload.get(c)
@@ -347,26 +413,32 @@ class TradingService:
         return self.db.execute(sql, [session_id, trade_date, *vals, _now()])
 
     def save_review(self, payload: dict, *, session_id: int, trade_date: str) -> int:
-        """保存/覆盖当日复盘（同一天重复保存视为更新）"""
+        """保存/覆盖当日评估（同一天重复保存视为更新）"""
+        values = (payload.get("q1_trend"), payload.get("q2_opportunity"),
+                  payload.get("q3_json"), payload.get("q4_json"),
+                  payload.get("q5_score"), payload.get("vp_user"),
+                  payload.get("vp_program"), payload.get("ctx_json"),
+                  payload.get("plan_stop"), payload.get("sell_reason"),
+                  payload.get("rule_ok"), payload.get("skipped", 0))
         existing = self.db.query_one(
             "SELECT id FROM reviews WHERE session_id=? AND trade_date=? ORDER BY id DESC LIMIT 1",
             (session_id, trade_date))
         if existing:
             self.db.conn.execute(
                 """UPDATE reviews SET q1_trend=?, q2_opportunity=?, q3_json=?, q4_json=?,
-                                      q5_score=?, skipped=? WHERE id=?""",
-                (payload.get("q1_trend"), payload.get("q2_opportunity"),
-                 payload.get("q3_json"), payload.get("q4_json"),
-                 payload.get("q5_score"), payload.get("skipped", 0), existing["id"]))
+                                      q5_score=?, vp_user=?, vp_program=?, ctx_json=?,
+                                      plan_stop=?, sell_reason=?, rule_ok=?, skipped=?
+                   WHERE id=?""",
+                (*values, existing["id"]))
             self.db.conn.commit()
             return int(existing["id"])
         return self.db.execute(
             """INSERT INTO reviews(session_id, trade_date, q1_trend, q2_opportunity,
-                                   q3_json, q4_json, q5_score, skipped, created_at)
-               VALUES(?,?,?,?,?,?,?,?,?)""",
-            (session_id, trade_date, payload.get("q1_trend"), payload.get("q2_opportunity"),
-             payload.get("q3_json"), payload.get("q4_json"), payload.get("q5_score"),
-             payload.get("skipped", 0), _now()))
+                                   q3_json, q4_json, q5_score, vp_user, vp_program,
+                                   ctx_json, plan_stop, sell_reason, rule_ok, skipped,
+                                   created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (session_id, trade_date, *values, _now()))
 
     def decisions(self, limit: int = 200) -> list[dict]:
         row = self._session_row()
@@ -485,3 +557,27 @@ class TradingService:
                WHERE f.session_id=? ORDER BY f.trade_date DESC, f.id DESC LIMIT ?""",
             (row["id"], limit))
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------ 交易回放
+    def _all_fills(self, sid: int) -> list[dict]:
+        return [dict(r) for r in self.db.query(
+            "SELECT * FROM fills WHERE session_id=? ORDER BY trade_date, id", (sid,))]
+
+    def closed_trade_info(self, sid: int | None = None) -> dict[int, dict]:
+        """{卖出成交 id: 盈亏 / 持仓期间最大浮亏}"""
+        row = self._session_row(sid)
+        if row is None:
+            return {}
+        bars = self.load_bars(row["symbol"], row["adjust"])
+        return journal.closed_trade_info(bars, self._all_fills(row["id"]))
+
+    def holding_risk(self, sid: int | None = None) -> dict | None:
+        """当前持仓：开仓以来按最低价计算的最大浮亏"""
+        row = self._session_row(sid)
+        if row is None:
+            return None
+        bars = self.load_bars(row["symbol"], row["adjust"])
+        if not bars:
+            return None
+        upto = int(row["cursor_index"]) + 1
+        return journal.holding_info(bars[:upto], self._all_fills(row["id"]))

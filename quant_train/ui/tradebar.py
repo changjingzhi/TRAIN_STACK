@@ -64,6 +64,7 @@ class TradeBar(QtWidgets.QWidget):
         self._countdown: int | None = None
         self._ready_text: str | None = None
         self._max_buy = 0
+        self._assessed = True      # 当天是否已完成「当前评估」（买入前置条件）
         self._base_hint = ""
         self._hint_timer = QtCore.QTimer(self)
         self._hint_timer.setSingleShot(True)
@@ -148,8 +149,11 @@ class TradeBar(QtWidgets.QWidget):
         root.addLayout(row)
 
     # ------------------------------------------------------------ 状态
-    def update_state(self, st, stats: dict | None = None) -> None:
+    def update_state(self, st, stats: dict | None = None,
+                     assessed: bool | None = None) -> None:
         self.state = st
+        if assessed is not None:
+            self._assessed = bool(assessed)
         if st is None:
             for c in (self.cell_pos, self.cell_equity, self.cell_win,
                       self.cell_return, self.cell_pnl):
@@ -178,11 +182,15 @@ class TradeBar(QtWidgets.QWidget):
         self._max_buy = int(getattr(st, "max_buy_qty", 0) or 0)
         if self._max_buy <= 0:      # 兜底（老状态对象）：粗算，不含费用
             self._max_buy = int(st.cash / max(st.bar.close, 0.01) / 100) * 100
-        self.btn_buy.setEnabled(self._max_buy > 0)
-        self.btn_half.setEnabled(self._max_buy >= 200)
+        # 买入双门禁：①今日已保存评估 ②资金够一手
+        can_buy = self._assessed and self._max_buy > 0
+        self.btn_buy.setEnabled(can_buy)
+        self.btn_half.setEnabled(can_buy and self._max_buy >= 200)
         # 常驻提示：现在的资金能买多少 / 能卖多少
         est = float(getattr(st, "est_price", 0) or st.bar.close)
-        if st.available_qty > 0:
+        if not self._assessed:
+            self.set_base_hint("请先完成并保存今日评估 → 才能买入")
+        elif st.available_qty > 0:
             self.set_base_hint(f"可用 ¥{st.cash:,.2f}　持仓 {st.available_qty:,} 股可卖"
                                f"　成本 {st.avg_cost:.2f}")
         else:
@@ -194,6 +202,9 @@ class TradeBar(QtWidgets.QWidget):
     # ------------------------------------------------------------ 下单
     def _buy_full(self) -> None:
         """买入 = 全仓（用 service 精算好的最大可买量）"""
+        if not self._assessed:
+            self.set_hint("请先在「当前评估」保存今日评估，之后才能买入", False)
+            return
         qty = int(self._max_buy)
         if qty <= 0:
             self.set_hint("可用资金不足一手（100 股）", False)
@@ -202,6 +213,9 @@ class TradeBar(QtWidgets.QWidget):
 
     def _buy_half(self) -> None:
         """半仓买入：全仓可买量的一半（按整手向下取）"""
+        if not self._assessed:
+            self.set_hint("请先在「当前评估」保存今日评估，之后才能买入", False)
+            return
         qty = int(self._max_buy // 2 // 100 * 100)
         if qty <= 0:
             self.set_hint("可用资金不足半仓（100 股）", False)

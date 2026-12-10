@@ -504,11 +504,23 @@ class StatsPanel(QtWidgets.QWidget):
 
 
 class ReviewPanel(QtWidgets.QWidget):
-    """每日复盘：常驻面板，不弹窗。可在等待倒计时期间随手填写。"""
+    """当前评估：常驻面板，不弹窗
+
+    训练闭环：
+    - 先自己判断「量价状态」，保存后才会显示程序判断与是否一致（避免先看答案）
+    - 程序同时给出 趋势阶段 / 均线排列 / 前期高点距离 / 价格结构，帮助判断是否追高
+    - 保存当天评估之后，交易条才解锁买入
+    """
+
+    RULE_OPTIONS = ["是", "否", "部分"]
+    SELL_REASONS = ["（未卖出）", "主动止盈", "主动止损", "趋势走坏被动退出", "计划外退出"]
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.current_date = ""
+        self._ctx = None          # domain.market_context.MarketContext
+        self._compare = ""        # 一致 / 不一致 / 未选择 / 程序无典型形态
+        self._program = ""
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(6, 4, 6, 4)
         lay.setSpacing(3)
@@ -522,12 +534,13 @@ class ReviewPanel(QtWidgets.QWidget):
         self.lbl_saved = QtWidgets.QLabel("")
         self.lbl_saved.setObjectName("dim")
         top.addWidget(self.lbl_saved, 1)
-        self.btn_save = QtWidgets.QPushButton("保存今日复盘")
+        self.btn_save = QtWidgets.QPushButton("保存当前评估")
         self.btn_save.setFixedHeight(24)
+        self.btn_save.setToolTip("保存今日评估后才能买入（每天都要先评估）")
         top.addWidget(self.btn_save)
         self.btn_export = QtWidgets.QPushButton("导出")
         self.btn_export.setFixedSize(64, 24)
-        self.btn_export.setToolTip("导出决策 / 成交 / 复盘 / 报告")
+        self.btn_export.setToolTip("导出决策 / 成交 / 评估 / 报告")
         top.addWidget(self.btn_export)
         lay.addLayout(top)
 
@@ -543,13 +556,31 @@ class ReviewPanel(QtWidgets.QWidget):
         self.cb_q2.addItems(["有 - 已做", "有 - 主动放弃", "没有机会"])
         self.cb_q3 = QtWidgets.QComboBox()
         self.cb_q3.addItems(["计划内执行", "临时起意", "按纪律放弃", "冲动交易", "无操作"])
-        self.sp_score = QtWidgets.QSpinBox()
-        self.sp_score.setRange(1, 5)
-        self.sp_score.setValue(3)
-        self.sp_score.setSuffix(" 分")
+        self.cb_rule = QtWidgets.QComboBox()
+        self.cb_rule.addItems(self.RULE_OPTIONS)
+
+        # 量价状态：与量价知识弹窗的 12 种形态对齐
+        from ..domain.market_context import VP_CHOICES
+        self.cb_vp = QtWidgets.QComboBox()
+        self.cb_vp.addItems(VP_CHOICES)
+        self.cb_vp.setCurrentText("看不清")
+        self.cb_vp.setToolTip("先自己判断今天的量价状态；保存后显示程序判断并对照")
+
+        self.sp_stop = QtWidgets.QDoubleSpinBox()
+        self.sp_stop.setRange(0, 100000)
+        self.sp_stop.setDecimals(2)
+        self.sp_stop.setSuffix(" 元")
+        self.sp_stop.setSpecialValueText("未设置")
+        self.sp_stop.setToolTip("买入计划的止损价：明确这一笔最多能亏多少")
+
+        self.cb_sell = QtWidgets.QComboBox()
+        self.cb_sell.addItems(self.SELL_REASONS)
+        self.cb_sell.setToolTip("卖出原因：区分主动止损 / 被动退出")
+
         self.ed_q4 = QtWidgets.QLineEdit()
         self.ed_q4.setPlaceholderText("明天要关注什么（可空）")
-        for w in (self.cb_q1, self.cb_q2, self.cb_q3, self.sp_score, self.ed_q4):
+        for w in (self.cb_q1, self.cb_q2, self.cb_q3, self.cb_rule, self.cb_vp,
+                  self.sp_stop, self.cb_sell, self.ed_q4):
             w.setFixedHeight(22)
 
         grid.addWidget(QtWidgets.QLabel("走势"), 0, 0)
@@ -558,16 +589,63 @@ class ReviewPanel(QtWidgets.QWidget):
         grid.addWidget(self.cb_q2, 0, 3)
         grid.addWidget(QtWidgets.QLabel("性质"), 1, 0)
         grid.addWidget(self.cb_q3, 1, 1)
-        grid.addWidget(QtWidgets.QLabel("打分"), 1, 2)
-        grid.addWidget(self.sp_score, 1, 3)
-        grid.addWidget(QtWidgets.QLabel("关注"), 2, 0)
-        grid.addWidget(self.ed_q4, 2, 1, 1, 3)
+        grid.addWidget(QtWidgets.QLabel("规则"), 1, 2)
+        grid.addWidget(self.cb_rule, 1, 3)
+        grid.addWidget(QtWidgets.QLabel("量价"), 2, 0)
+        grid.addWidget(self.cb_vp, 2, 1, 1, 3)
+        grid.addWidget(QtWidgets.QLabel("止损"), 3, 0)
+        grid.addWidget(self.sp_stop, 3, 1)
+        grid.addWidget(QtWidgets.QLabel("卖出"), 3, 2)
+        grid.addWidget(self.cb_sell, 3, 3)
+        grid.addWidget(QtWidgets.QLabel("关注"), 4, 0)
+        grid.addWidget(self.ed_q4, 4, 1, 1, 3)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
         lay.addLayout(grid)
+
+        # ---- 程序研判 + 量价对照（保存前不显示答案） ----
+        self.lbl_info = QtWidgets.QLabel("")
+        self.lbl_info.setWordWrap(True)
+        self.lbl_info.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.lbl_info.setStyleSheet("color:#848e9c; font-size:11px;")
+        lay.addWidget(self.lbl_info)
         lay.addStretch(1)
         self.reset_form()
 
+    # ------------------------------------------------------------ 程序研判
+    def set_context(self, ctx) -> None:
+        """每次刷新时调用：更新程序侧的盘面结构（不含量价答案）"""
+        self._ctx = ctx
+        self._render_info()
+
+    def show_compare(self, compare: str, program: str) -> None:
+        """保存评估后调用：揭晓程序判断与对照结论"""
+        self._compare = compare or ""
+        self._program = program or ""
+        self._render_info()
+
+    def _render_info(self) -> None:
+        parts: list[str] = []
+        ctx = self._ctx
+        if ctx is not None:
+            if ctx.trend_stage:
+                parts.append(f"趋势 {ctx.trend_stage}")
+            if ctx.ma_align:
+                parts.append(ctx.ma_align)
+            if ctx.high_note:
+                parts.append(ctx.high_note)
+            if ctx.price_structure:
+                parts.append(ctx.price_structure)
+        head = "程序研判：" + (" · ".join(parts) if parts else "数据不足")
+        if self._compare:
+            color = {"一致": "#0ecb81", "不一致": "#f6465d"}.get(self._compare, "#f0b90b")
+            tail = (f"　｜　量价对照 <b style='color:{color}'>{self._compare}</b>"
+                    f"（程序：{self._program or '—'}）")
+        else:
+            tail = "　｜　量价对照：保存评估后显示"
+        self.lbl_info.setText(head + tail)
+
+    # ------------------------------------------------------------ 表单状态
     def reset_form(self) -> None:
         """回到「无事发生」的初始状态：机会=没有机会、性质=无操作
 
@@ -576,22 +654,28 @@ class ReviewPanel(QtWidgets.QWidget):
         self.cb_q1.setCurrentText("看不清")
         self.cb_q2.setCurrentText("没有机会")
         self.cb_q3.setCurrentText("无操作")
-        self.sp_score.setValue(3)
+        self.cb_rule.setCurrentText("是")
+        self.cb_vp.setCurrentText("看不清")
+        self.sp_stop.setValue(0)
+        self.cb_sell.setCurrentText("（未卖出）")
         self.ed_q4.clear()
+        self._compare = ""
+        self._program = ""
         self.lbl_saved.setText("")
+        self._render_info()
 
     def set_date(self, trade_date: str) -> None:
         if trade_date != self.current_date:
             self.current_date = trade_date
-            self.lbl_date.setText(f"复盘日：{trade_date}")
+            self.lbl_date.setText(f"评估日：{trade_date}")
             self.reset_form()
 
     def on_trade(self, side: str) -> None:
-        """下单成功后自动填复盘表单（优先按买入操作）
+        """下单成功后自动填评估表单（优先按买入操作）
 
         只在表单还是「无事发生」默认值时才改，用户手选了其他项就不覆盖。
         买入 → 机会「有 - 已做」+ 性质「计划内执行」
-        卖出 → 性质「计划内执行」（机会保持用户选择）
+        卖出 → 性质「计划内执行」
         """
         if side == "buy":
             if self.cb_q2.currentText() in ("", "没有机会"):
@@ -603,11 +687,15 @@ class ReviewPanel(QtWidgets.QWidget):
                 self.cb_q3.setCurrentText("计划内执行")
 
     def payload(self) -> dict:
+        sell_reason = self.cb_sell.currentText()
         return {
             "q1_trend": self.cb_q1.currentText(),
             "q2_opportunity": self.cb_q2.currentText(),
             "q3_json": json.dumps({"type": self.cb_q3.currentText()}, ensure_ascii=False),
             "q4_json": json.dumps({"watch": self.ed_q4.text().strip()}, ensure_ascii=False),
-            "q5_score": self.sp_score.value(),
+            "vp_user": self.cb_vp.currentText(),
+            "plan_stop": self.sp_stop.value() or None,
+            "sell_reason": None if sell_reason == "（未卖出）" else sell_reason,
+            "rule_ok": self.cb_rule.currentText(),
             "skipped": 0,
         }

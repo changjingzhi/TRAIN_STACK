@@ -163,6 +163,12 @@ CREATE TABLE IF NOT EXISTS decisions(
     note          TEXT,
     is_planned    INTEGER,
     snapshot_json TEXT,
+    vp_label      TEXT,
+    trend_stage   TEXT,
+    high_distance REAL,
+    ma_align      TEXT,
+    price_structure TEXT,
+    sell_reason   TEXT,
     immutable     INTEGER DEFAULT 1,
     created_at    TEXT
 );
@@ -177,6 +183,12 @@ CREATE TABLE IF NOT EXISTS reviews(
     q3_json      TEXT,
     q4_json      TEXT,
     q5_score     INTEGER,
+    vp_user      TEXT,
+    vp_program   TEXT,
+    ctx_json     TEXT,
+    plan_stop    REAL,
+    sell_reason  TEXT,
+    rule_ok      TEXT,
     skipped      INTEGER DEFAULT 0,
     created_at   TEXT
 );
@@ -239,6 +251,16 @@ class Database:
             self._conn.execute("ALTER TABLE bars ADD COLUMN pe_ttm REAL")
         if "pb_mrq" not in bar_cols:
             self._conn.execute("ALTER TABLE bars ADD COLUMN pb_mrq REAL")
+        # v0.2：决策增加盘面结构字段
+        self._ensure_columns("decisions", {
+            "vp_label": "TEXT", "trend_stage": "TEXT", "high_distance": "REAL",
+            "ma_align": "TEXT", "price_structure": "TEXT", "sell_reason": "TEXT",
+        })
+        # v0.2：当前评估增加量价对照与计划字段
+        self._ensure_columns("reviews", {
+            "vp_user": "TEXT", "vp_program": "TEXT", "ctx_json": "TEXT",
+            "plan_stop": "REAL", "sell_reason": "TEXT", "rule_ok": "TEXT",
+        })
 
     # ------------------------------------------------------------- 基础
     @property
@@ -254,6 +276,16 @@ class Database:
         except Exception:
             self._conn.rollback()
             raise
+
+    def _ensure_columns(self, table: str, columns: dict[str, str]) -> None:
+        """给旧库补列（SQLite 的 ALTER TABLE ADD COLUMN）"""
+        try:
+            have = {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+        except sqlite3.DatabaseError:
+            return
+        for name, decl in columns.items():
+            if name not in have:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
         cur = self._conn.execute(sql, tuple(params))
