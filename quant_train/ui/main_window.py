@@ -24,7 +24,7 @@ from .theme import DARK_QSS, dark_titlebar
 from .tradebar import TradeBar
 
 # 默认布局版本：改动默认面板尺寸/面板集合时 +1，使旧的状态缓存失效一次
-LAYOUT_VERSION = 4
+LAYOUT_VERSION = 5
 
 
 def _json_key(raw, key: str) -> str:
@@ -268,7 +268,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # 左栏只留持仓（250），底部只留当前评估（高度刚好放下表单），其余全给 K 线图
         self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
-        self.resizeDocks([self.dock_review], [196], QtCore.Qt.Orientation.Vertical)
+        self.resizeDocks([self.dock_review], [224], QtCore.Qt.Orientation.Vertical)
         self.setMinimumSize(1024, 600)
 
     def _build_actions(self) -> None:
@@ -941,11 +941,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.move(max(avail.left(), 0) + 8, max(avail.top(), 0) + 8)
 
     def _apply_default_sizes(self) -> None:
-        """默认布局尺寸：左栏 250，底部当前评估 196，其余空间给 K 线"""
+        """默认布局尺寸：左栏 250，底部当前评估 224，其余空间给 K 线"""
         self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
         bottom = [self.dock_review] if self.dock_review.isVisible() else []
         if bottom:
-            self.resizeDocks(bottom[:1], [196], QtCore.Qt.Orientation.Vertical)
+            self.resizeDocks(bottom[:1], [224], QtCore.Qt.Orientation.Vertical)
 
     def _restore_layout(self) -> None:
         s = self._settings()
@@ -1000,7 +1000,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, d)
             d.show()
         self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
-        self.resizeDocks([self.dock_review], [196], QtCore.Qt.Orientation.Vertical)
+        self.resizeDocks([self.dock_review], [224], QtCore.Qt.Orientation.Vertical)
         self.status_label.setText("已恢复默认布局")
 
     def on_settings(self) -> None:

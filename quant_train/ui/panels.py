@@ -603,12 +603,54 @@ class ReviewPanel(QtWidgets.QWidget):
         grid.setColumnStretch(3, 1)
         lay.addLayout(grid)
 
-        # ---- 程序研判 + 量价对照（保存前不显示答案） ----
+        # ---- 程序研判（盘面结构，不含量价答案） ----
         self.lbl_info = QtWidgets.QLabel("")
         self.lbl_info.setWordWrap(True)
         self.lbl_info.setTextFormat(QtCore.Qt.TextFormat.RichText)
         self.lbl_info.setStyleSheet("color:#848e9c; font-size:11px;")
         lay.addWidget(self.lbl_info)
+
+        # ---- 判断对照条：我的判断 vs 程序判断 vs 结论 ----
+        self.compare_bar = QtWidgets.QFrame()
+        self.compare_bar.setObjectName("cmpBar")
+        self.compare_bar.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.compare_bar.setStyleSheet(
+            "#cmpBar { background:#10151b; border:1px solid #2b3543; border-radius:4px; }")
+        self.compare_bar.setFixedHeight(26)
+        bar = QtWidgets.QHBoxLayout(self.compare_bar)
+        bar.setContentsMargins(10, 2, 10, 2)
+        bar.setSpacing(6)
+
+        def _cap(text: str) -> QtWidgets.QLabel:
+            lb = QtWidgets.QLabel(text)
+            lb.setStyleSheet("color:#848e9c; font-size:11px;")
+            return lb
+
+        title = QtWidgets.QLabel("判断对照")
+        title.setStyleSheet("color:#f0b90b; font-size:11px; font-weight:700;")
+        bar.addWidget(title)
+        bar.addWidget(_cap("我的判断"))
+        self.lbl_cmp_mine = QtWidgets.QLabel("—")
+        self.lbl_cmp_mine.setStyleSheet(
+            "color:#eaecef; font-size:12px; font-weight:600;")
+        bar.addWidget(self.lbl_cmp_mine)
+        bar.addWidget(_cap("｜"))
+        bar.addWidget(_cap("程序判断"))
+        self.lbl_cmp_prog = QtWidgets.QLabel("保存后揭晓")
+        self.lbl_cmp_prog.setStyleSheet(
+            "color:#eaecef; font-size:12px; font-weight:600;")
+        bar.addWidget(self.lbl_cmp_prog)
+        bar.addWidget(_cap("｜"))
+        bar.addWidget(_cap("结论"))
+        self.lbl_cmp_result = QtWidgets.QLabel("待对照")
+        self.lbl_cmp_result.setStyleSheet(
+            "color:#848e9c; font-size:12px; font-weight:700;")
+        bar.addWidget(self.lbl_cmp_result)
+        bar.addStretch(1)
+        lay.addWidget(self.compare_bar)
+
+        self.cb_vp.currentTextChanged.connect(lambda _: self._update_compare_bar())
         lay.addStretch(1)
         self.reset_form()
 
@@ -623,6 +665,7 @@ class ReviewPanel(QtWidgets.QWidget):
         self._compare = compare or ""
         self._program = program or ""
         self._render_info()
+        self._update_compare_bar()
 
     def _render_info(self) -> None:
         parts: list[str] = []
@@ -637,13 +680,25 @@ class ReviewPanel(QtWidgets.QWidget):
             if ctx.price_structure:
                 parts.append(ctx.price_structure)
         head = "程序研判：" + (" · ".join(parts) if parts else "数据不足")
+        self.lbl_info.setText(head)
+
+    def _update_compare_bar(self) -> None:
+        """对照条：我的判断 vs 程序判断 vs 结论（保存前不揭晓答案）"""
+        mine = self.cb_vp.currentText()
+        mine_text = mine if mine and mine != "看不清" else "—"
         if self._compare:
-            color = {"一致": "#0ecb81", "不一致": "#f6465d"}.get(self._compare, "#f0b90b")
-            tail = (f"　｜　量价对照 <b style='color:{color}'>{self._compare}</b>"
-                    f"（程序：{self._program or '—'}）")
+            prog = self._program or "—"
+            result = self._compare
+            color = {"一致": "#0ecb81", "不一致": "#f6465d"}.get(result, "#f0b90b")
         else:
-            tail = "　｜　量价对照：保存评估后显示"
-        self.lbl_info.setText(head + tail)
+            prog = "保存后揭晓"
+            result = "待对照"
+            color = "#848e9c"
+        self.lbl_cmp_mine.setText(mine_text)
+        self.lbl_cmp_prog.setText(prog)
+        self.lbl_cmp_result.setText(result)
+        self.lbl_cmp_result.setStyleSheet(
+            f"color:{color}; font-size:12px; font-weight:700;")
 
     # ------------------------------------------------------------ 表单状态
     def reset_form(self) -> None:
@@ -663,6 +718,7 @@ class ReviewPanel(QtWidgets.QWidget):
         self._program = ""
         self.lbl_saved.setText("")
         self._render_info()
+        self._update_compare_bar()
 
     def set_date(self, trade_date: str) -> None:
         if trade_date != self.current_date:
