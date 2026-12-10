@@ -19,6 +19,7 @@
 | 当前评估 | 底部常驻面板：走势 / 机会 / 性质 / 规则 / **量价判断（与程序对照）** / 止损计划 / 卖出原因 / 关注；**保存评估后才能买入** |
 | 记录 | 「交易记录 / 评估记录 / 决策日志」独立窗口（非模态）；决策日志带成交价、盈亏、趋势阶段、均线、规则 |
 | 数据管理 | 工具栏「管理数据」：查看每只标的的 K 线数 / 区间 / 复权 / 训练局数，支持删除（级联清理记录） |
+| 大盘状态 | 底部「当前评估」显示当天大盘（沪深300 → 上证指数 → 深证成指 → 创业板指）的涨跌 / 趋势 / 均线 / 量能，随交易日推进自动切换 |
 | 推进 | 点击「下一交易日」后等待 N 秒（1–600 可调）自动进入下一天，**全程不弹窗**，防连点/防改系统时间 |
 | 导出 | 决策记录（TXT / CSV）、成交、评估、Markdown 训练报告；目录 `{导出时间}/{代码_名称}/` |
 
@@ -40,6 +41,9 @@ python python\fetch_daily.py --universe --exclude-st --max-count 40 `
 
 # 3) 导入数据库
 python tools\seed.py
+
+# 3b) 可选：下载大盘指数（评估面板显示当天大盘状态）
+python python\fetch_index.py --start 2020-01-01 --end 2025-09-30
 
 # 4) 启动
 python run.py
@@ -74,7 +78,7 @@ python tests\test_ui_advance.py    # 推进不弹窗 11 项
 python tools\check_records.py      # 记录弹窗 16 项
 python tools\check_cash.py         # 初始资金 9 项
 python tools\check_tradebar.py     # 交易条/门禁/图表 14 项
-python tools\check_v2_features.py  # 导出目录/评估门禁/研判/删数据 11 项
+python tools\check_v2_features.py  # 导出目录/评估门禁/研判/大盘/删数据 13 项
 ```
 
 ## 交易规则（当前实现）

@@ -20,6 +20,9 @@ from .domain.rules import (check_lot, max_buyable_qty, price_limits, round_money
                            round_price)
 from .domain.signals import SignalResult, evaluate as evaluate_signal
 
+# 大盘指数优先级：沪深300 → 上证指数 → 深证成指 → 创业板指
+INDEX_PREFERENCE = ("000300.SH", "000001.SH", "399001.SZ", "399006.SZ")
+
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
@@ -61,11 +64,19 @@ class TradingService:
 
     # ------------------------------------------------------------ 基础查询
     def symbols(self) -> list[dict]:
+        """可训练标的（不含指数）"""
         rows = self.db.query(
             """SELECT b.symbol AS symbol, COUNT(*) AS n, MIN(b.date) AS d0,
                       MAX(b.date) AS d1, COALESCE(i.name, '') AS name
                FROM bars b LEFT JOIN instruments i ON i.symbol = b.symbol
+               WHERE COALESCE(i.board, '') <> 'INDEX'
                GROUP BY b.symbol ORDER BY b.symbol""")
+        return [dict(r) for r in rows]
+
+    def index_symbols(self) -> list[dict]:
+        rows = self.db.query(
+            """SELECT symbol, COALESCE(name, symbol) AS name FROM instruments
+               WHERE board='INDEX' ORDER BY symbol""")
         return [dict(r) for r in rows]
 
     def symbol_name(self, symbol: str) -> str:
@@ -110,6 +121,7 @@ class TradingService:
         """已导入数据概览：代码 / 名称 / K 线数 / 区间 / 训练局数 / 导入批次"""
         rows = self.db.query(
             """SELECT b.symbol AS symbol, COALESCE(i.name, '') AS name,
+                      COALESCE(i.board, '') AS board,
                       COUNT(*) AS n, MIN(b.date) AS d0, MAX(b.date) AS d1,
                       GROUP_CONCAT(DISTINCT b.adjust) AS adjusts,
                       (SELECT COUNT(*) FROM sessions s WHERE s.symbol = b.symbol) AS sessions,
@@ -308,6 +320,46 @@ class TradingService:
         """当前交易日的量价状态 / 趋势阶段 / 均线排列 / 价格结构（程序侧）"""
         return market_context.analyze(self.visible_bars())
 
+    def market_index(self, trade_date: str | None = None) -> dict | None:
+        """当天的大盘状态：优先沪深300，其次上证/深证/创业板
+
+        只使用已导入的指数日线（board='INDEX'），并按交易日截断到当天。
+        """
+        row = self._session_row()
+        if trade_date is None:
+            trade_date = row["cursor_date"] if row else None
+        if not trade_date:
+            return None
+        infos = {r["symbol"]: r["name"] for r in self.index_symbols()}
+        order = [s for s in INDEX_PREFERENCE if s in infos]
+        order += [s for s in sorted(infos) if s not in order]
+        for sym in order:
+            bars = [b for b in self.load_bars(sym, "none") if b.date <= trade_date]
+            if len(bars) < 20:
+                continue
+            cur = bars[-1]
+            pre = cur.preclose or (bars[-2].close if len(bars) >= 2 else cur.close)
+            pct = (cur.close / pre - 1) * 100 if pre else 0.0
+            ctx = market_context.analyze(bars)
+            name = infos.get(sym) or sym
+            parts = [f"{name} {pct:+.2f}% ({cur.date})"]
+            if ctx is not None:
+                parts.append(ctx.trend_stage)
+                parts.append(ctx.ma_align)
+                parts.append(f"{ctx.vp_volume}（量比 {ctx.volume_ratio:.2f}）")
+                parts.append(ctx.vp_label)
+            return {
+                "symbol": sym, "name": name, "date": cur.date,
+                "close": cur.close, "pct_chg": round(pct, 2),
+                "trend_stage": ctx.trend_stage if ctx else "",
+                "ma_align": ctx.ma_align if ctx else "",
+                "vp_label": ctx.vp_label if ctx else "",
+                "volume_state": ctx.vp_volume if ctx else "",
+                "volume_ratio": ctx.volume_ratio if ctx else 0.0,
+                "text": " · ".join(parts),
+            }
+        return None
+
     def has_review(self, trade_date: str | None = None,
                    sid: int | None = None) -> bool:
         """当天是否已完成「当前评估」（买入的前置条件）"""
@@ -399,7 +451,8 @@ class TradingService:
         cols = ("direction", "trend", "tech", "fundamental", "entry_ok", "buy_tags",
                 "sell_tags", "risk", "horizon", "stop_price", "take_price", "note",
                 "is_planned", "snapshot_json", "vp_label", "trend_stage",
-                "high_distance", "ma_align", "price_structure", "sell_reason")
+                "high_distance", "ma_align", "price_structure", "sell_reason",
+                "market_state")
         vals = []
         for c in cols:
             v = payload.get(c)
@@ -419,7 +472,8 @@ class TradingService:
                   payload.get("q5_score"), payload.get("vp_user"),
                   payload.get("vp_program"), payload.get("ctx_json"),
                   payload.get("plan_stop"), payload.get("sell_reason"),
-                  payload.get("rule_ok"), payload.get("skipped", 0))
+                  payload.get("rule_ok"), payload.get("market_json"),
+                  payload.get("skipped", 0))
         existing = self.db.query_one(
             "SELECT id FROM reviews WHERE session_id=? AND trade_date=? ORDER BY id DESC LIMIT 1",
             (session_id, trade_date))
@@ -427,7 +481,8 @@ class TradingService:
             self.db.conn.execute(
                 """UPDATE reviews SET q1_trend=?, q2_opportunity=?, q3_json=?, q4_json=?,
                                       q5_score=?, vp_user=?, vp_program=?, ctx_json=?,
-                                      plan_stop=?, sell_reason=?, rule_ok=?, skipped=?
+                                      plan_stop=?, sell_reason=?, rule_ok=?, market_json=?,
+                                      skipped=?
                    WHERE id=?""",
                 (*values, existing["id"]))
             self.db.conn.commit()
@@ -435,9 +490,9 @@ class TradingService:
         return self.db.execute(
             """INSERT INTO reviews(session_id, trade_date, q1_trend, q2_opportunity,
                                    q3_json, q4_json, q5_score, vp_user, vp_program,
-                                   ctx_json, plan_stop, sell_reason, rule_ok, skipped,
-                                   created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                   ctx_json, plan_stop, sell_reason, rule_ok, market_json,
+                                   skipped, created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (session_id, trade_date, *values, _now()))
 
     def decisions(self, limit: int = 200) -> list[dict]:

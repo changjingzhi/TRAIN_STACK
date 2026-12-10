@@ -17,7 +17,7 @@ from .domain import journal
 from .domain.market_context import compare_vp
 
 DECISION_HEADER = [
-    "日期", "方向", "市场趋势", "成交价", "数量", "盈亏", "量价(程序)", "趋势阶段",
+    "日期", "方向", "市场趋势", "大盘", "成交价", "数量", "盈亏", "量价(程序)", "趋势阶段",
     "前期高点距离", "均线排列", "价格结构", "技术面", "基本面", "适合入场", "风险",
     "预期周期", "买入理由", "卖出理由", "止损价", "止盈价", "卖出原因",
     "实际最大浮亏", "按计划执行", "备注", "当日评估", "快照", "创建时间",
@@ -28,7 +28,7 @@ TRADE_HEADER = [
 ]
 REVIEW_HEADER = [
     "日期", "今日走势", "交易机会", "操作性质", "我的量价判断", "程序量价",
-    "量价对照", "明日关注", "止损计划", "卖出原因", "符合规则", "是否跳过",
+    "量价对照", "大盘", "明日关注", "止损计划", "卖出原因", "符合规则", "是否跳过",
 ]
 
 
@@ -68,6 +68,17 @@ def _dict_value(raw, key: str) -> str:
     return _tags(raw)
 
 
+def _market_text(raw) -> str:
+    """从 reviews.market_json 里取大盘摘要"""
+    if not raw:
+        return ""
+    try:
+        v = json.loads(raw)
+    except (TypeError, ValueError):
+        return ""
+    return str(v.get("text") or "") if isinstance(v, dict) else ""
+
+
 def format_review(r) -> str:
     """把一条评估压成一行可读文本"""
     if r is None:
@@ -91,6 +102,9 @@ def format_review(r) -> str:
         parts.append(f"卖出原因:{r['sell_reason']}")
     if r["rule_ok"]:
         parts.append(f"符合规则:{r['rule_ok']}")
+    market = _market_text(r["market_json"])
+    if market:
+        parts.append(f"大盘:{market}")
     q4 = _dict_value(r["q4_json"], "watch")
     if q4:
         parts.append(f"关注:{q4}")
@@ -183,7 +197,7 @@ def export_decisions(db: Database, session_id: int, path: str | Path) -> int:
         info = closed.get(int(_val(r, "fill_id") or 0)) if fill_side == "sell" else None
         data.append([
             r["trade_date"], SIDE_TEXT.get(r["direction"] or "", r["direction"] or ""),
-            r["trend"] or "",
+            r["trend"] or "", r["market_state"] or "",
             f"{fill_price:.2f}" if fill_price else "",
             f"{fill_qty:,}" if fill_qty else "",
             f"{info['pnl']:+.2f}" if info else "",
@@ -247,6 +261,8 @@ def _decision_lines(r, rev_map: dict[str, str], sep: str,
         out.append("  盘面：" + " · ".join(market))
     if r["sell_reason"]:
         out.append(f"  卖出原因：{r['sell_reason']}")
+    if r["market_state"]:
+        out.append(f"  大盘：{r['market_state']}")
 
     buy_tags = _tags(r["buy_tags"])
     sell_tags = _tags(r["sell_tags"])
@@ -368,6 +384,7 @@ def export_reviews(db: Database, session_id: int, path: str | Path) -> int:
             r["trade_date"], r["q1_trend"] or "", r["q2_opportunity"] or "",
             _tags(r["q3_json"]), r["vp_user"] or "", r["vp_program"] or "",
             compare_vp(r["vp_user"], r["vp_program"]),
+            _market_text(r["market_json"]),
             _tags(r["q4_json"]),
             f"{r['plan_stop']:.2f}" if r["plan_stop"] else "",
             r["sell_reason"] or "", r["rule_ok"] or "",
@@ -407,7 +424,7 @@ def export_session_report(db: Database, session_id: int, stats: dict,
             f"{_val(r, 'fill_price'):.2f}" if _val(r, "fill_price") else "",
             f"{info['pnl']:+.2f}" if info else "",
             r["vp_label"] or "", r["trend_stage"] or "", r["ma_align"] or "",
-            r["price_structure"] or "", r["risk"] or "",
+            r["price_structure"] or "", r["market_state"] or "", r["risk"] or "",
             _tags(r["buy_tags"]), r["note"] or "", rev_map.get(r["trade_date"], ""),
         ])
 
@@ -431,6 +448,7 @@ def export_session_report(db: Database, session_id: int, stats: dict,
     rev_rows = [[r["trade_date"], r["q1_trend"] or "", r["q2_opportunity"] or "",
                  _tags(r["q3_json"]), r["vp_user"] or "", r["vp_program"] or "",
                  compare_vp(r["vp_user"], r["vp_program"]),
+                 _market_text(r["market_json"]),
                  _tags(r["q4_json"]), r["rule_ok"] or ""] for r in reviews]
 
     pf = stats.get("profit_factor", 0)
@@ -466,7 +484,7 @@ def export_session_report(db: Database, session_id: int, stats: dict,
         "## 2. 交易决策记录",
         "",
         _md_table(["日期", "方向", "成交价", "盈亏", "量价(程序)", "趋势阶段",
-                   "均线排列", "价格结构", "风险", "买入理由", "备注", "当日评估"],
+                   "均线排列", "价格结构", "大盘", "风险", "买入理由", "备注", "当日评估"],
                   dec_rows),
         "",
         "## 3. 成交明细",
@@ -477,7 +495,7 @@ def export_session_report(db: Database, session_id: int, stats: dict,
         "## 4. 每日评估",
         "",
         _md_table(["日期", "走势", "机会", "操作性质", "我的量价", "程序量价",
-                   "对照", "明日关注", "符合规则"], rev_rows),
+                   "对照", "大盘", "明日关注", "符合规则"], rev_rows),
         "",
         "---",
         "",

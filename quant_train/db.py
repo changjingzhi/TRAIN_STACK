@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS decisions(
     ma_align      TEXT,
     price_structure TEXT,
     sell_reason   TEXT,
+    market_state  TEXT,
     immutable     INTEGER DEFAULT 1,
     created_at    TEXT
 );
@@ -189,6 +190,7 @@ CREATE TABLE IF NOT EXISTS reviews(
     plan_stop    REAL,
     sell_reason  TEXT,
     rule_ok      TEXT,
+    market_json  TEXT,
     skipped      INTEGER DEFAULT 0,
     created_at   TEXT
 );
@@ -255,11 +257,13 @@ class Database:
         self._ensure_columns("decisions", {
             "vp_label": "TEXT", "trend_stage": "TEXT", "high_distance": "REAL",
             "ma_align": "TEXT", "price_structure": "TEXT", "sell_reason": "TEXT",
+            "market_state": "TEXT",
         })
         # v0.2：当前评估增加量价对照与计划字段
         self._ensure_columns("reviews", {
             "vp_user": "TEXT", "vp_program": "TEXT", "ctx_json": "TEXT",
             "plan_stop": "REAL", "sell_reason": "TEXT", "rule_ok": "TEXT",
+            "market_json": "TEXT",
         })
 
     # ------------------------------------------------------------- 基础

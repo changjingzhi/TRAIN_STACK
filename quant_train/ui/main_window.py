@@ -24,7 +24,7 @@ from .theme import DARK_QSS, dark_titlebar
 from .tradebar import TradeBar
 
 # 默认布局版本：改动默认面板尺寸/面板集合时 +1，使旧的状态缓存失效一次
-LAYOUT_VERSION = 5
+LAYOUT_VERSION = 6
 
 
 def _json_key(raw, key: str) -> str:
@@ -268,7 +268,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # 左栏只留持仓（250），底部只留当前评估（高度刚好放下表单），其余全给 K 线图
         self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
-        self.resizeDocks([self.dock_review], [224], QtCore.Qt.Orientation.Vertical)
+        self.resizeDocks([self.dock_review], [242], QtCore.Qt.Orientation.Vertical)
         self.setMinimumSize(1024, 600)
 
     def _build_actions(self) -> None:
@@ -417,6 +417,9 @@ class MainWindow(QtWidgets.QMainWindow):
                                  qty=st.qty, cost=st.avg_cost)
         self.review_panel.set_date(st.cursor_date)
         self.review_panel.set_context(self.svc.market_context())
+        mkt = self.svc.market_index(st.cursor_date)
+        self.review_panel.set_market(mkt["text"] if mkt else "",
+                                     mkt["pct_chg"] if mkt else None)
         chg = ((st.bar.close / st.bar.preclose - 1) * 100) if st.bar.preclose else 0.0
         title_name = f" {st.name}" if st.name else ""
         self.setWindowTitle(
@@ -590,7 +593,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     d["direction"] or "", d["direction"] or ""),
                 price, qty, pnl_text,
                 d["vp_label"] or d["trend"] or "", d["trend_stage"] or "",
-                d["ma_align"] or "", d["risk"] or "", d["horizon"] or "",
+                d["ma_align"] or "", d["market_state"] or "",
+                d["risk"] or "", d["horizon"] or "",
                 f"{d['stop_price']:.2f}" if d["stop_price"] else "", planned,
                 "、".join(tags),
             ])
@@ -708,8 +712,11 @@ class MainWindow(QtWidgets.QMainWindow):
                      "cash": st.cash, "qty": st.qty, "avg_cost": st.avg_cost})
         ctx = self.svc.market_context()
         review = self.svc.review_for(st.cursor_date)
+        mkt = self.svc.market_index(st.cursor_date)
         if ctx is not None:
             snap["market"] = ctx.to_dict()
+        if mkt is not None:
+            snap["index_market"] = mkt
         payload = {
             "direction": side,
             "trend": sig.zone_text,
@@ -730,6 +737,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "ma_align": ctx.ma_align if ctx else None,
             "price_structure": ctx.price_structure if ctx else None,
             "sell_reason": (review.get("sell_reason") if side == "sell" and review else None),
+            "market_state": mkt["text"] if mkt else None,
         }
         if side == "buy" and review:
             if review.get("plan_stop"):
@@ -752,8 +760,8 @@ class MainWindow(QtWidgets.QMainWindow):
                         [82, 60, 84, 72, 108, 108, 56, 110, 40], self._refresh_reviews),
             "decisions": ("决策日志",
                           ["日期", "方向", "价格", "数量", "盈亏", "量价(程序)",
-                           "趋势阶段", "均线", "风险", "周期", "止损", "规则", "理由"],
-                          [82, 42, 56, 56, 72, 106, 78, 78, 38, 52, 54, 42, 150],
+                           "趋势阶段", "均线", "大盘", "风险", "周期", "止损", "规则", "理由"],
+                          [82, 42, 56, 56, 72, 106, 78, 78, 150, 38, 52, 54, 42, 140],
                           self._refresh_decisions),
         }
         if kind not in spec:
@@ -825,6 +833,9 @@ class MainWindow(QtWidgets.QMainWindow):
         if ctx is not None:
             payload["vp_program"] = ctx.vp_label
             payload["ctx_json"] = json.dumps(ctx.to_dict(), ensure_ascii=False)
+        mkt = self.svc.market_index(st.cursor_date)
+        if mkt is not None:
+            payload["market_json"] = json.dumps(mkt, ensure_ascii=False)
         rid = self.svc.save_review(payload,
                                    session_id=st.session_id,
                                    trade_date=st.cursor_date)
@@ -941,11 +952,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.move(max(avail.left(), 0) + 8, max(avail.top(), 0) + 8)
 
     def _apply_default_sizes(self) -> None:
-        """默认布局尺寸：左栏 250，底部当前评估 224，其余空间给 K 线"""
+        """默认布局尺寸：左栏 250，底部当前评估 242，其余空间给 K 线"""
         self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
         bottom = [self.dock_review] if self.dock_review.isVisible() else []
         if bottom:
-            self.resizeDocks(bottom[:1], [224], QtCore.Qt.Orientation.Vertical)
+            self.resizeDocks(bottom[:1], [242], QtCore.Qt.Orientation.Vertical)
 
     def _restore_layout(self) -> None:
         s = self._settings()
@@ -1000,7 +1011,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.addDockWidget(QtCore.Qt.DockWidgetArea.BottomDockWidgetArea, d)
             d.show()
         self.resizeDocks([self.dock_pos], [250], QtCore.Qt.Orientation.Horizontal)
-        self.resizeDocks([self.dock_review], [224], QtCore.Qt.Orientation.Vertical)
+        self.resizeDocks([self.dock_review], [242], QtCore.Qt.Orientation.Vertical)
         self.status_label.setText("已恢复默认布局")
 
     def on_settings(self) -> None:

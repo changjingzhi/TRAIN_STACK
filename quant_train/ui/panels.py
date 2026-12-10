@@ -604,6 +604,11 @@ class ReviewPanel(QtWidgets.QWidget):
         lay.addLayout(grid)
 
         # ---- 程序研判（盘面结构，不含量价答案） ----
+        self.lbl_market = QtWidgets.QLabel("大盘：—")
+        self.lbl_market.setStyleSheet("color:#848e9c; font-size:12px;")
+        self.lbl_market.setWordWrap(True)
+        lay.addWidget(self.lbl_market)
+
         self.lbl_info = QtWidgets.QLabel("")
         self.lbl_info.setWordWrap(True)
         self.lbl_info.setTextFormat(QtCore.Qt.TextFormat.RichText)
@@ -655,6 +660,17 @@ class ReviewPanel(QtWidgets.QWidget):
         self.reset_form()
 
     # ------------------------------------------------------------ 程序研判
+    def set_market(self, text: str, pct: float | None = None) -> None:
+        """当天大盘状态（指数行情已导入时显示）"""
+        if not text:
+            self.lbl_market.setText("大盘：未导入指数数据（python/fetch_index.py 下载）")
+            self.lbl_market.setStyleSheet("color:#848e9c; font-size:12px;")
+            return
+        color = "#f6465d" if (pct or 0) >= 0 else "#0ecb81"
+        self.lbl_market.setText("大盘：" + text)
+        self.lbl_market.setStyleSheet(
+            f"color:{color}; font-size:12px; font-weight:600;")
+
     def set_context(self, ctx) -> None:
         """每次刷新时调用：更新程序侧的盘面结构（不含量价答案）"""
         self._ctx = ctx

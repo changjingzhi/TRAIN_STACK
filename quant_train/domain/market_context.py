@@ -24,13 +24,38 @@ DIR_UP, DIR_DOWN, DIR_STALL_UP, DIR_STALL_DOWN = "上涨", "下跌", "滞涨", "
 
 VP_UNKNOWN = "无典型形态"
 
-# 用户在「当前评估」里可选量价状态（与量价知识弹窗的 12 种形态对齐）
-VP_CHOICES: list[str] = [
-    "高位放量下跌", "高位放量滞涨", "高位缩量上涨", "高位缩量下跌",
-    "中位放量上涨", "下跌中途缩量阴跌", "中途缩量上涨",
-    "低位放量下跌", "低位放量上涨", "低位放量滞跌", "低位缩量上涨",
-    VP_UNKNOWN, "看不清",
+# 22 种典型量价形态：（优先级, 形态名, 典型含义）
+# 公式：量价状态 = 方向 × 量能 + 位置、广度、持续性 + 背离
+VP_CATALOG: list[tuple[str, str, str]] = [
+    # ---------------- ★★★ 核心：最危险 / 最佳机会 ----------------
+    ("★★★", "高位放量下跌", "出货 / 趋势反转，最危险"),
+    ("★★★", "顶部放量下跌", "顶部确认，放量杀跌，第一时间离场"),
+    ("★★★", "高位放量滞涨", "顶部第一信号，涨不动就是危险"),
+    ("★★★", "高位放量上涨", "加速赶顶，情绪高潮，追高最危险"),
+    ("★★★", "中途放量上涨", "趋势确认，最佳进场"),
+    ("★★★", "中位放量下跌", "下跌中继确认，反弹结束，勿接飞刀"),
+    ("★★★", "下跌中途缩量阴跌", "流动性出清，最磨人、最不该抄底"),
+    # ---------------- ★★☆ 重点：需验证 ----------------
+    ("★★☆", "低位放量下跌", "投降式抛售，常接近底部（“最后一跌”）"),
+    ("★★☆", "低位放量上涨", "反转启动，但需次日 / 第三日验证"),
+    ("★★☆", "顶部缩量上涨", "量价背离，见顶预警"),
+    ("★★☆", "高位缩量滞涨", "缩量滞涨，动能衰竭，见顶预警"),
+    ("★★☆", "低位放量滞跌", "承接盘出现，止跌信号"),
+    ("★★☆", "低位放量滞涨", "反弹遇阻，承接不足，防二次探底"),
+    ("★★☆", "中位放量滞涨", "上攻遇阻，警惕由涨转跌"),
+    ("★★☆", "低位缩量下跌", "卖压衰竭，但未见承接，继续观察"),
+    # ---------------- ★☆☆ 了解：观察项 ----------------
+    ("★☆☆", "高位缩量上涨", "待观察，可能只是缩量创新高"),
+    ("★☆☆", "低位缩量上涨", "反抽无力，多半夭折"),
+    ("★☆☆", "高位缩量下跌", "正常休整，趋势未破前不必恐慌"),
+    ("★☆☆", "中途缩量上涨", "惜售新高，趋势未破"),
+    ("★☆☆", "低位缩量滞跌", "抛压衰竭，等待放量确认"),
+    ("★☆☆", "中位缩量滞跌", "回调缩量，抛压有限"),
+    ("★☆☆", "中位缩量滞涨", "方向待选择，等量能变化"),
 ]
+
+# 用户在「当前评估」里可选量价状态（与量价知识弹窗的 22 种形态对齐）
+VP_CHOICES: list[str] = [name for _, name, _ in VP_CATALOG] + [VP_UNKNOWN, "看不清"]
 
 # ---------------------------------------------------------------- 可调阈值
 POSITION_WINDOW = 60        # 位置判断回看窗口（K 线根数）
@@ -40,6 +65,7 @@ VOLUME_UP_RATIO = 1.5       # 当日量 ≥ 1.5×前 5 日均量 → 放量
 VOLUME_SHRINK_RATIO = 0.7   # 当日量 ≤ 0.7×前 5 日均量 → 缩量
 MOVE_PCT = 1.0              # 涨跌 ≥ 1% 才算上涨/下跌，否则算滞涨/滞跌
 TREND_SLOPE_PCT = 0.3       # MA20 五根斜率 ≥ 0.3% 才算趋势
+NEAR_TOP_PCT = 0.97         # 收盘 ≥ 前高 97% 视为「顶部区域」
 
 
 @dataclass
@@ -53,6 +79,7 @@ class MarketContext:
     vp_volume: str = ""           # 放量/缩量/平量
     vp_direction: str = ""        # 上涨/下跌/滞涨/滞跌
     vp_detail: str = ""           # 位置 · 量比 · 涨跌幅
+    volume_ratio: float = 0.0     # 当日量 / 前 5 日均量
     trend_stage: str = ""         # 当前趋势阶段
     high_distance_pct: float | None = None   # 距前期高点（负=低于前高）
     high_note: str = ""           # 「距 60 日高点 -3.2%」/「突破前高 +1.1%」
@@ -76,24 +103,37 @@ def _nan_to_none(v) -> float | None:
     return None if np.isnan(v) else v
 
 
-def _vp_label(position: str, volume: str, direction: str) -> str:
-    """按「位置 × 量能 × 方向」归类到 12 种典型量价形态（不行就返回无典型形态）"""
+def _vp_label(position: str, volume: str, direction: str,
+              near_top: bool = False) -> str:
+    """按「位置 × 量能 × 方向」归类到 22 种典型量价形态（不行返回无典型形态）"""
     if position == POSITION_HIGH:
         if volume == VOL_UP and direction == DIR_DOWN:
-            return "高位放量下跌"
+            return "顶部放量下跌" if near_top else "高位放量下跌"
         if volume == VOL_UP and direction == DIR_STALL_UP:
             return "高位放量滞涨"
+        if volume == VOL_UP and direction == DIR_UP:
+            return "高位放量上涨"
         if volume == VOL_SHRINK and direction == DIR_UP:
-            return "高位缩量上涨"
+            return "顶部缩量上涨" if near_top else "高位缩量上涨"
         if volume == VOL_SHRINK and direction == DIR_DOWN:
             return "高位缩量下跌"
+        if volume == VOL_SHRINK and direction == DIR_STALL_UP:
+            return "高位缩量滞涨"
     elif position == POSITION_MID:
         if volume == VOL_UP and direction == DIR_UP:
-            return "中位放量上涨"
-        if volume == VOL_SHRINK and direction == DIR_DOWN:
-            return "下跌中途缩量阴跌"
+            return "中途放量上涨"
+        if volume == VOL_UP and direction == DIR_DOWN:
+            return "中位放量下跌"
+        if volume == VOL_UP and direction == DIR_STALL_UP:
+            return "中位放量滞涨"
         if volume == VOL_SHRINK and direction == DIR_UP:
             return "中途缩量上涨"
+        if volume == VOL_SHRINK and direction == DIR_DOWN:
+            return "下跌中途缩量阴跌"
+        if volume == VOL_SHRINK and direction == DIR_STALL_DOWN:
+            return "中位缩量滞跌"
+        if volume == VOL_SHRINK and direction == DIR_STALL_UP:
+            return "中位缩量滞涨"
     else:  # 低位
         if volume == VOL_UP and direction == DIR_DOWN:
             return "低位放量下跌"
@@ -101,8 +141,14 @@ def _vp_label(position: str, volume: str, direction: str) -> str:
             return "低位放量上涨"
         if volume == VOL_UP and direction == DIR_STALL_DOWN:
             return "低位放量滞跌"
+        if volume == VOL_UP and direction == DIR_STALL_UP:
+            return "低位放量滞涨"
         if volume == VOL_SHRINK and direction == DIR_UP:
             return "低位缩量上涨"
+        if volume == VOL_SHRINK and direction == DIR_DOWN:
+            return "低位缩量下跌"
+        if volume == VOL_SHRINK and direction == DIR_STALL_DOWN:
+            return "低位缩量滞跌"
     return VP_UNKNOWN
 
 
@@ -171,7 +217,10 @@ def analyze(bars) -> MarketContext | None:
     ctx.vp_position = position
     ctx.vp_volume = volume
     ctx.vp_direction = direction
-    ctx.vp_label = _vp_label(position, volume, direction)
+    ctx.volume_ratio = round(vol_ratio, 2)
+    prior_high = float(np.max(high[max(0, i - HIGH_WINDOW):i])) if i >= 1 else float(high[i])
+    near_top = prior_high > 0 and float(close[i]) >= prior_high * NEAR_TOP_PCT
+    ctx.vp_label = _vp_label(position, volume, direction, near_top)
     ctx.vp_detail = f"{position} · {volume}（量比 {vol_ratio:.2f}）· {direction}（{pct:+.2f}%）"
 
     # ---------------- 均线
@@ -223,8 +272,7 @@ def analyze(bars) -> MarketContext | None:
 
     # ---------------- 前期高点距离（不含当日）
     if i >= 1:
-        ph = float(np.max(high[max(0, i - HIGH_WINDOW):i]))
-        dist = (float(close[i]) / ph - 1) * 100 if ph > 0 else 0.0
+        dist = (float(close[i]) / prior_high - 1) * 100 if prior_high > 0 else 0.0
         ctx.high_distance_pct = round(dist, 2)
         ctx.high_note = (f"突破 {HIGH_WINDOW} 日高点 +{dist:.2f}%" if dist > 0
                          else f"距 {HIGH_WINDOW} 日高点 {dist:.2f}%")

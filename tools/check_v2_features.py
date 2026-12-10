@@ -74,6 +74,14 @@ def main() -> int:
     check("盘面研判非空", ctx is not None and all([
         ctx.trend_stage, ctx.ma_align, ctx.price_structure, ctx.vp_label]))
 
+    # 3b. 大盘状态（仅在已导入指数时校验）
+    idx_syms = {r["symbol"] for r in svc.index_symbols()}
+    check("训练标的不含指数", not (idx_syms & {s["symbol"] for s in svc.symbols()}),
+          str(idx_syms))
+    if idx_syms:
+        mkt = svc.market_index()
+        check("能取到当天大盘", mkt is not None and bool(mkt["text"]), str(mkt))
+
     # 4. 删除数据（选一只没有训练记录的）
     target = next((s["symbol"] for s in syms[1:] if s["symbol"] != sym), None)
     before = db.query_one("SELECT COUNT(*) n FROM bars WHERE symbol=?", (target,))["n"]

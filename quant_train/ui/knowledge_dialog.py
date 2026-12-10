@@ -7,23 +7,11 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..domain.market_context import VP_CATALOG
 from .records_dialog import DIALOG_QSS, DialogHeader
 
-# (优先级, 状态, 典型含义) —— 内容固定，仅用于复习查看
-VOLUME_PRICE_KNOWLEDGE: list[tuple[str, str, str]] = [
-    ("★★★", "高位放量下跌", "出货 / 趋势反转，最危险"),
-    ("★★★", "中途放量上涨", "趋势确认，最佳进场"),
-    ("★★★", "高位放量滞涨", "顶部第一信号"),
-    ("★★★", "下跌中途缩量阴跌", "流动性出清，最磨人、最不该抄底"),
-    ("★★☆", "低位放量下跌", "投降式抛售，常接近底部（“最后一跌”）"),
-    ("★★☆", "低位放量上涨", "反转启动，但需次日/第三日验证"),
-    ("★★☆", "顶部缩量上涨", "量价背离，见顶预警"),
-    ("★★☆", "低位放量滞跌", "承接盘出现"),
-    ("★☆☆", "高位缩量上涨", "待观察，可能只是缩量创新高"),
-    ("★☆☆", "低位缩量上涨", "反抽无力，多半夭折"),
-    ("★☆☆", "高位缩量下跌", "正常休整"),
-    ("★☆☆", "中途缩量上涨", "惜售新高，趋势未破"),
-]
+# 22 种典型量价形态（与「当前评估」下拉、程序研判共用同一份目录）
+VOLUME_PRICE_KNOWLEDGE: list[tuple[str, str, str]] = VP_CATALOG
 
 STAR_COLORS = {"★★★": "#f6465d", "★★☆": "#f0b90b", "★☆☆": "#848e9c"}
 
@@ -35,7 +23,7 @@ class KnowledgeDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle("量价关系速查")
         self.setObjectName("knowledge")
-        self.resize(760, 620)
+        self.resize(920, 720)
         self.setModal(False)
         self.setWindowFlags(QtCore.Qt.WindowType.Window
                             | QtCore.Qt.WindowType.FramelessWindowHint)
@@ -68,7 +56,7 @@ class KnowledgeDialog(QtWidgets.QDialog):
         lbl_title = QtWidgets.QLabel("量价关系速查 · 复习")
         lbl_title.setObjectName("dlgTitle")
         bar.addWidget(lbl_title)
-        lbl_info = QtWidgets.QLabel("12 种典型形态")
+        lbl_info = QtWidgets.QLabel(f"{len(VOLUME_PRICE_KNOWLEDGE)} 种典型形态")
         lbl_info.setObjectName("dim")
         bar.addWidget(lbl_info)
         bar.addStretch(1)
@@ -99,10 +87,11 @@ class KnowledgeDialog(QtWidgets.QDialog):
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setColumnWidth(0, 90)
-        self.table.setColumnWidth(1, 210)
+        self.table.setColumnWidth(1, 230)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.horizontalHeader().setHighlightSections(False)
-        self.table.verticalHeader().setDefaultSectionSize(32)
+        self.table.setFont(QtGui.QFont("Microsoft YaHei UI", 8))
+        self.table.verticalHeader().setDefaultSectionSize(24)
         font_bold = QtGui.QFont("Microsoft YaHei UI", 9)
         font_bold.setBold(True)
         for r, (stars, pattern, meaning) in enumerate(VOLUME_PRICE_KNOWLEDGE):
@@ -139,8 +128,11 @@ class KnowledgeDialog(QtWidgets.QDialog):
         card.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
         card.setStyleSheet("#formulaCard { background:#10151b;"
                            " border:1px solid #2b3543; border-radius:4px; }")
-        row = QtWidgets.QHBoxLayout(card)
-        row.setContentsMargins(12, 8, 12, 8)
+        outer = QtWidgets.QVBoxLayout(card)
+        outer.setContentsMargins(12, 8, 12, 8)
+        outer.setSpacing(4)
+        row = QtWidgets.QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(10)
 
         lbl_eq = QtWidgets.QLabel("量价状态 =")
@@ -174,4 +166,12 @@ class KnowledgeDialog(QtWidgets.QDialog):
         row.addWidget(lbl_plus2)
         row.addWidget(part("背离", "3 种", "#c084fc"))
         row.addStretch(1)
+        outer.addLayout(row)
+        note = QtWidgets.QLabel(
+            "方向：上涨 / 下跌 / 滞涨 / 滞跌　·　量能：放量 / 缩量　·　"
+            "位置：高位 / 中位 / 低位　·　广度、持续性、背离用于修正强弱；"
+            "同一组「位置 × 量能 × 方向」对应下方一种典型形态")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#848e9c; font-size:11px;")
+        outer.addWidget(note)
         return card
