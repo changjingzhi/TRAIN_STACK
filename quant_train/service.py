@@ -98,6 +98,20 @@ class TradingService:
             return ("", "", 0)
         return (row["d0"], row["d1"], int(row["n"]))
 
+    def date_by_trading_days(self, symbol: str, start_date: str, days: int,
+                             adjust: str = "qfq") -> str | None:
+        """从 start_date 起第 days 个交易日的日期（含起始日当天）
+
+        新建训练时用「训练长度（月）× 21 个交易日」推算结束日期；
+        超出已有行情时收敛到最后一个交易日，由调用方校验区间。
+        """
+        bars = self.load_bars(symbol, adjust)
+        idx = next((i for i, b in enumerate(bars) if b.date >= start_date), None)
+        if idx is None:
+            return None
+        j = min(idx + max(0, int(days) - 1), len(bars) - 1)
+        return bars[j].date
+
     def load_bars(self, symbol: str, adjust: str = "qfq") -> list[Bar]:
         key = (symbol, adjust)
         if key in self._bars_cache:
@@ -444,6 +458,9 @@ class TradingService:
                     "UPDATE orders SET decision_id=? WHERE id=?",
                     (decision_id, order_id))
         self._snapshot(row["id"], st.cursor_date)
+        if result.ok:
+            # 成交后立即校准当天评估，避免出现「买了却记录没有机会 / 无操作」
+            self._sync_review_after_fill(row["id"], st.cursor_date)
         return result, order_id
 
     # ------------------------------------------------------------ 决策
@@ -466,7 +483,15 @@ class TradingService:
         return self.db.execute(sql, [session_id, trade_date, *vals, _now()])
 
     def save_review(self, payload: dict, *, session_id: int, trade_date: str) -> int:
-        """保存/覆盖当日评估（同一天重复保存视为更新）"""
+        """保存/覆盖当日评估（同一天重复保存视为更新）
+
+        保存前先与当天实际成交对齐：有成交时机会不能是「没有机会」、
+        性质不能是「无操作」，保证交易记录与每日判断一致。
+        """
+        if not payload.get("skipped"):
+            # 「跳过未评估」的记录不参与对齐，保持原样
+            payload, _ = self.align_review_with_fills(
+                payload, session_id=session_id, trade_date=trade_date)
         values = (payload.get("q1_trend"), payload.get("q2_opportunity"),
                   payload.get("q3_json"), payload.get("q4_json"),
                   payload.get("q5_score"), payload.get("vp_user"),
@@ -494,6 +519,100 @@ class TradingService:
                                    skipped, created_at)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (session_id, trade_date, *values, _now()))
+
+    # ------------------------------------------------------------ 评估一致性
+    def _fill_sides(self, session_id: int, trade_date: str) -> set[str]:
+        """当天已成交的方向集合（buy / sell）"""
+        rows = self.db.query(
+            "SELECT DISTINCT side FROM fills WHERE session_id=? AND trade_date=?",
+            (session_id, trade_date))
+        return {str(r["side"]) for r in rows}
+
+    @staticmethod
+    def _align_review_payload(payload: dict, sides: set[str]) -> tuple[dict, list[str]]:
+        """按成交方向修正评估默认值，返回 (修正后 payload, 修正说明)
+
+        只修正默认 / 空值，不覆盖用户明确选择的其它选项：
+        - 当天有买入成交：机会「没有机会」→「有 - 已做」
+        - 当天有任意成交：性质「无操作」→「计划内执行」
+        """
+        if not sides:
+            return payload, []
+        out = dict(payload)
+        fixes: list[str] = []
+        q2 = str(out.get("q2_opportunity") or "")
+        if "buy" in sides and q2 in ("", "没有机会"):
+            out["q2_opportunity"] = "有 - 已做"
+            fixes.append("机会→有 - 已做")
+        q3 = ""
+        try:
+            v = json.loads(out.get("q3_json") or "{}")
+        except (TypeError, ValueError):
+            v = {}
+        if isinstance(v, dict):
+            q3 = str(v.get("type") or "")
+        if q3 in ("", "无操作"):
+            out["q3_json"] = json.dumps({"type": "计划内执行"}, ensure_ascii=False)
+            fixes.append("性质→计划内执行")
+        return out, fixes
+
+    def align_review_with_fills(self, payload: dict, *, session_id: int,
+                                trade_date: str) -> tuple[dict, list[str]]:
+        """让「当前评估」与实际成交一致（供保存评估 / 下单后同步调用）"""
+        return self._align_review_payload(
+            payload, self._fill_sides(session_id, trade_date))
+
+    def _sync_review_after_fill(self, session_id: int, trade_date: str) -> int | None:
+        """成交后把当天已保存的评估校准过来（当天没保存评估则不动）"""
+        row = self.db.query_one(
+            "SELECT * FROM reviews WHERE session_id=? AND trade_date=? "
+            "ORDER BY id DESC LIMIT 1", (session_id, trade_date))
+        if row is None or row["skipped"]:
+            return None
+        payload, fixes = self.align_review_with_fills(
+            {"q2_opportunity": row["q2_opportunity"], "q3_json": row["q3_json"]},
+            session_id=session_id, trade_date=trade_date)
+        if not fixes:
+            return None
+        with self.db.tx() as conn:
+            conn.execute(
+                "UPDATE reviews SET q2_opportunity=?, q3_json=? WHERE id=?",
+                (payload["q2_opportunity"], payload["q3_json"], row["id"]))
+        return int(row["id"])
+
+    def reconcile_reviews(self, session_id: int | None = None) -> int:
+        """修正历史数据：有成交却记成「没有机会 / 无操作」的评估
+
+        启动时调用一次，把旧训练局也校正到与成交一致；返回修正条数。
+        session_id 为空时检查全部训练局。
+        """
+        if session_id is None:
+            sids = [int(r["id"]) for r in self.db.query("SELECT id FROM sessions")]
+        else:
+            sids = [int(session_id)]
+        fixed = 0
+        for sid in sids:
+            sides_map: dict[str, set[str]] = {}
+            for f in self.db.query(
+                    "SELECT DISTINCT trade_date, side FROM fills WHERE session_id=?", (sid,)):
+                sides_map.setdefault(str(f["trade_date"]), set()).add(str(f["side"]))
+            if not sides_map:
+                continue
+            for r in self.db.query(
+                    "SELECT * FROM reviews WHERE session_id=? "
+                    "AND COALESCE(skipped, 0)=0", (sid,)):
+                payload, fixes = self._align_review_payload(
+                    {"q2_opportunity": r["q2_opportunity"], "q3_json": r["q3_json"]},
+                    sides_map.get(str(r["trade_date"]), set()))
+                if not fixes:
+                    continue
+                self.db.conn.execute(
+                    "UPDATE reviews SET q2_opportunity=?, q3_json=? WHERE id=?",
+                    (payload["q2_opportunity"], payload["q3_json"], r["id"]))
+                fixed += 1
+        if fixed:
+            self.db.conn.commit()
+        return fixed
 
     def decisions(self, limit: int = 200) -> list[dict]:
         row = self._session_row()

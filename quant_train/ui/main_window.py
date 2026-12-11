@@ -71,12 +71,17 @@ class NewSessionDialog(QtWidgets.QDialog):
         hint.setWordWrap(True)
         lay.addRow("", hint)
 
-        # 随机训练长度：2 ~ 12 个月（每月按 21 个交易日折算）
-        self.cb_months = QtWidgets.QComboBox()
-        for m in range(2, 13):
-            self.cb_months.addItem(f"{m} 个月（约 {m * 21} 个交易日）", m)
-        self.cb_months.setCurrentIndex(1)   # 默认 3 个月
-        lay.addRow("随机训练长度", self.cb_months)
+        # 训练长度：按月折算（每月 21 个交易日）；指定标的模式也可「自定义」按结束日期
+        self.cb_len = QtWidgets.QComboBox()
+        for m in range(1, 25):
+            self.cb_len.addItem(f"{m} 个月（约 {m * 21} 个交易日）", m)
+        self.cb_len.addItem("自定义（按结束日期）", 0)
+        random_mode = self.cb_mode.currentData() == "random"
+        self.cb_len.setCurrentIndex(2 if random_mode else self.cb_len.count() - 1)
+        self.cb_len.setToolTip(
+            "指定标的：选月份后按交易日自动计算结束日期；选「自定义」可手选结束日期\n"
+            "随机训练：起点之后至少保留这么多交易日")
+        lay.addRow("训练长度", self.cb_len)
 
         self.cb_symbol = QtWidgets.QComboBox()
         self._symbols = svc.symbols()
@@ -133,13 +138,53 @@ class NewSessionDialog(QtWidgets.QDialog):
         lay.addRow(btns)
 
         self.cb_mode.currentIndexChanged.connect(self._sync_mode)
+        self.cb_len.currentIndexChanged.connect(self._apply_length)
+        self.ed_start.dateChanged.connect(lambda _: self._apply_length())
         self._sync_mode()
 
     def _sync_mode(self) -> None:
         random_mode = self.cb_mode.currentData() == "random"
-        for w in (self.cb_symbol, self.ed_start, self.ed_end):
+        for w in (self.cb_symbol, self.ed_start):
             w.setEnabled(not random_mode)
-        self.cb_months.setEnabled(random_mode)
+        if random_mode and self._length_months() <= 0:
+            self.cb_len.setCurrentIndex(2)      # 随机模式不能用「自定义」→ 默认 3 个月
+        label = self.layout().labelForField(self.cb_len)
+        if isinstance(label, QtWidgets.QLabel):
+            label.setText("随机训练长度" if random_mode else "训练长度")
+        self._apply_length()
+
+    def _length_months(self) -> int:
+        """当前选择的训练长度（月）；「自定义」返回 0"""
+        try:
+            return int(self.cb_len.currentData() or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _apply_length(self) -> None:
+        """指定标的模式：按月份自动推算结束日期；自定义时交还用户填写"""
+        if not hasattr(self, "ed_end"):
+            return
+        months = self._length_months()
+        if self.cb_mode.currentData() == "random":
+            self.ed_end.setEnabled(False)
+            if months <= 0:                     # 随机模式不能用「自定义」
+                self.cb_len.setCurrentIndex(2)
+            return
+        self.ed_end.setEnabled(months <= 0)
+        if months <= 0:
+            return
+        sym = self.cb_symbol.currentData()
+        if not sym:
+            return
+        start = self.ed_start.date().toString("yyyy-MM-dd")
+        end = self.svc.date_by_trading_days(sym, start, months * 21)
+        if not end:
+            return
+        d = QtCore.QDate.fromString(end, "yyyy-MM-dd")
+        if d.isValid():
+            self.ed_end.blockSignals(True)
+            self.ed_end.setDate(d)
+            self.ed_end.blockSignals(False)
 
     def _sync_range(self) -> None:
         """切换标的后把日期范围限定在该标的已有行情内"""
@@ -156,10 +201,15 @@ class NewSessionDialog(QtWidgets.QDialog):
             ed.setDateRange(d0, d1)
             ed.setDate(value)
             ed.blockSignals(False)
+        self._apply_length()
 
     def accept(self) -> None:
         if self.cb_mode.currentData() == "manual" and self.ed_end.date() <= self.ed_start.date():
-            QtWidgets.QMessageBox.warning(self, "日期无效", "结束日期必须晚于开始日期。")
+            QtWidgets.QMessageBox.warning(
+                self, "日期无效",
+                "结束日期必须晚于开始日期。\n"
+                "若已选择训练长度，请换一个更早的开始日期或更短的长度，"
+                "或把「训练长度」改为「自定义」后手动选结束日期。")
             return
         super().accept()
 
@@ -167,7 +217,7 @@ class NewSessionDialog(QtWidgets.QDialog):
         return {
             "mode": self.cb_mode.currentData(),
             "warmup": int(self.cb_warmup.currentData()),
-            "min_days": int(self.cb_months.currentData()) * 21,
+            "min_days": (self._length_months() or 3) * 21,
             "symbol": self.cb_symbol.currentData(),
             "start_date": self.ed_start.date().toString("yyyy-MM-dd"),
             "end_date": self.ed_end.date().toString("yyyy-MM-dd"),
@@ -203,8 +253,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._fit_to_screen()
         dark_titlebar(self)
         self._ensure_session()
+        # 旧训练局里「买了却记成没有机会 / 无操作」的评估，启动时一次性校正
+        self._fixed_reviews = self.svc.reconcile_reviews()
         self.refresh_all(rebuild_chart=True)
         self._restore_gate()
+        if self._fixed_reviews:
+            self.status_label.setText(
+                f"已自动校正 {self._fixed_reviews} 条与成交不一致的评估记录")
     # ------------------------------------------------------------ 构建
     def _build_central(self) -> None:
         self.chart_panel = ChartPanel()
@@ -677,6 +732,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"@ {result.price:.2f}　费用 {result.fees.total:,.2f}", True)
             # 评估表单跟着操作走（买入 → 有-已做 / 计划内执行）
             self.review_panel.on_trade(side)
+            # service.place_order 已把当天评估按成交同步，这里同步保存状态文案
+            row = self.svc.review_for(st.cursor_date)
+            if row is not None:
+                self.review_panel.lbl_saved.setText(
+                    f"已保存当前评估 #{row['id']}（{st.cursor_date}，已按成交同步）")
         else:
             self.trade_bar.set_hint(f"未成交：{result.reason}", False)
         self.refresh_all(rebuild_chart=True)
@@ -829,6 +889,18 @@ class MainWindow(QtWidgets.QMainWindow):
         if st is None:
             return
         payload = self.review_panel.payload()
+        # 当天已成交时，机会/性质不能记成「没有机会 / 无操作」
+        payload, fixes = self.svc.align_review_with_fills(
+            payload, session_id=st.session_id, trade_date=st.cursor_date)
+        if fixes:
+            q3_text = ""
+            try:
+                q3_text = str(json.loads(payload.get("q3_json") or "{}")
+                              .get("type") or "")
+            except (TypeError, ValueError):
+                q3_text = ""
+            self.review_panel.apply_trade_alignment(
+                payload.get("q2_opportunity") or "", q3_text)
         ctx = self.svc.market_context()
         if ctx is not None:
             payload["vp_program"] = ctx.vp_label
@@ -841,7 +913,10 @@ class MainWindow(QtWidgets.QMainWindow):
                                    trade_date=st.cursor_date)
         cmp_text = compare_vp(payload.get("vp_user"), payload.get("vp_program") or "")
         self.review_panel.show_compare(cmp_text, payload.get("vp_program") or "")
-        self.review_panel.lbl_saved.setText(f"已保存当前评估 #{rid}（{st.cursor_date}）")
+        saved = f"已保存当前评估 #{rid}（{st.cursor_date}）"
+        if fixes:
+            saved += "；今日已有成交，已同步 " + "、".join(fixes)
+        self.review_panel.lbl_saved.setText(saved)
         self._refresh_reviews()
         # 解锁买入 + 刷新持仓最大浮亏等派生信息
         self.refresh_all(rebuild_chart=False)

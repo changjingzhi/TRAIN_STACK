@@ -758,6 +758,21 @@ class ReviewPanel(QtWidgets.QWidget):
             if self.cb_q3.currentText() in ("", "无操作"):
                 self.cb_q3.setCurrentText("计划内执行")
 
+    def apply_trade_alignment(self, opportunity: str = "", nature: str = "") -> bool:
+        """按「成交校准后」的评估值回填表单（服务层已写入同值）
+
+        用于用户保存评估时手选了与成交矛盾的值：服务层会纠正，
+        表单同步显示纠正后的值，避免界面与记录不一致。
+        """
+        changed = False
+        if opportunity and self.cb_q2.currentText() != opportunity:
+            self.cb_q2.setCurrentText(opportunity)
+            changed = True
+        if nature and self.cb_q3.currentText() != nature:
+            self.cb_q3.setCurrentText(nature)
+            changed = True
+        return changed
+
     def payload(self) -> dict:
         sell_reason = self.cb_sell.currentText()
         return {
