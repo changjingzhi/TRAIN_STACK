@@ -43,7 +43,11 @@ python python\fetch_daily.py --universe --exclude-st --max-count 40 `
 python tools\seed.py
 
 # 3b) 可选：下载大盘指数（评估面板显示当天大盘状态）
-python python\fetch_index.py --start 2020-01-01 --end 2025-09-30
+python python\fetch_index.py --start 2020-01-01 --end 2025-09-30   # 全量
+python python\fetch_index.py --incremental --end 2025-09-30       # 增量（合并已有 CSV）
+
+# 3c) 可选：导出一份合并的「大盘状态」CSV（四个指数 + 涨跌幅/量能/趋势/均线）
+python tools\export_market_state.py
 
 # 4) 启动
 python run.py
