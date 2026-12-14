@@ -133,9 +133,10 @@ def review_map(db: Database, session_id: int) -> dict[str, str]:
 
 def session_export_dir(db: Database, session_id: int,
                        root: str | Path | None = None) -> Path:
-    """导出目录：{根目录}/{导出时间戳}/{代码_名称}/
+    """导出目录：{根目录}/{日期 YYYY-MM-DD}/{时间 HH-MM-SS}/{代码_名称}/
 
-    每次导出都进一个新的时间文件夹，方便同一只股票多次导出互不覆盖。
+    日期 / 时间分成两级，同一只股票同一天多次导出按时间分文件夹，互不覆盖；
+    时间相同（同一秒多次导出）自动加 _2 后缀。
     """
     root = Path(root) if root else config.EXPORT_DIR
     row = db.query_one("SELECT symbol, cursor_date FROM sessions WHERE id=?", (session_id,))
@@ -149,11 +150,13 @@ def session_export_dir(db: Database, session_id: int,
             name = ""
         folder = f"{row['symbol']}_{name}" if name else row["symbol"]
         folder = re.sub(r'[\\/:*?"<>|]', "_", folder)
-    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    d = root / stamp / folder
+    now = datetime.now()
+    day = now.strftime("%Y-%m-%d")
+    stamp = now.strftime("%H-%M-%S")
+    d = root / day / stamp / folder
     k = 2
     while d.exists():                     # 同一秒内多次导出
-        d = root / f"{stamp}_{k}" / folder
+        d = root / day / f"{stamp}_{k}" / folder
         k += 1
     d.mkdir(parents=True, exist_ok=True)
     return d
@@ -590,7 +593,7 @@ def export_operations_txt(db: Database, session_id: int, stats: dict,
 
 
 def export_all(db: Database, session_id: int, outdir: str | Path, stats: dict) -> list[Path]:
-    """全部导出到「{outdir}/{导出时间戳}/{代码_名称}/」子文件夹"""
+    """全部导出到「{outdir}/{日期}/{时间}/{代码_名称}/」子文件夹"""
     outdir = session_export_dir(db, session_id, outdir)
     row = db.query_one("SELECT symbol, start_date FROM sessions WHERE id=?", (session_id,))
     tag = f"{row['symbol']}_{row['start_date']}_s{session_id}" if row else f"s{session_id}"

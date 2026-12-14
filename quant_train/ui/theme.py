@@ -81,6 +81,13 @@ QCalendarWidget QAbstractItemView {
     selection-background-color: #1f6feb; selection-color: #ffffff;
 }
 QComboBox QAbstractItemView { background: #10151b; border: 1px solid #2b3543; }
+QListWidget, QListView {
+    background: #0d1218; border: 1px solid #2b3543;
+    alternate-background-color: #10151b;
+    selection-background-color: #1b2a45; selection-color: #ffffff;
+}
+QListWidget::item { padding: 3px 6px; }
+QListWidget::item:selected { background: #1f6feb; color: #ffffff; }
 QTableWidget, QTableView {
     background: #0d1218; gridline-color: #1e252f; border: 1px solid #232a33;
     selection-background-color: #1b2a45; alternate-background-color: #10151b;

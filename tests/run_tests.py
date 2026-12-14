@@ -467,7 +467,10 @@ def test_import_real_file():
     svc = TradingService(db)
     sid = svc.create_session("600110.SH", initial_cash=100000)
     st = svc.state()
-    check("真实数据可开会话", st is not None and st.cursor_date == res.date_min,
+    # v0.1.9：起点前至少保留 warmup 根历史（默认 60），不再从数据第一根开始
+    expect = svc.load_bars("600110.SH")[60].date
+    check("真实数据可开会话（起点前保留 60 根历史）",
+          st is not None and st.cursor_index == 60 and st.cursor_date == expect,
           st.cursor_date if st else "")
     db.close()
 

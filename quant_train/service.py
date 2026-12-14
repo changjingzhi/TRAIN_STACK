@@ -145,6 +145,32 @@ class TradingService:
                GROUP BY b.symbol ORDER BY b.symbol""")
         return [dict(r) for r in rows]
 
+    def warmup_date(self, symbol: str, warmup: int, adjust: str = "qfq") -> str:
+        """最早可用作训练起点的日期：它之前至少有 warmup 根 K 线
+
+        新建训练时开始日期不能早于这个日期，否则起点之前没有历史可看，
+        图上只剩一两根 K 线（会被拉得很宽）。
+        """
+        row = self.db.query_one(
+            "SELECT date FROM bars WHERE symbol=? AND adjust=? ORDER BY date LIMIT 1 OFFSET ?",
+            (symbol, adjust, max(0, int(warmup))))
+        return row["date"] if row else ""
+
+    def default_start_date(self, symbol: str, warmup: int, days: int = 250,
+                           adjust: str = "qfq") -> str:
+        """默认训练起点：取倒数第 days 根，且保证前面至少有 warmup 根历史"""
+        row = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM bars WHERE symbol=? AND adjust=?", (symbol, adjust))
+        n = int(row["n"]) if row else 0
+        if n <= 0:
+            return ""
+        lo = max(0, min(int(warmup), n - 3))
+        idx = max(lo, n - max(1, int(days)))
+        r2 = self.db.query_one(
+            "SELECT date FROM bars WHERE symbol=? AND adjust=? ORDER BY date LIMIT 1 OFFSET ?",
+            (symbol, adjust, idx))
+        return r2["date"] if r2 else ""
+
     def delete_symbol(self, symbol: str) -> dict:
         """删除一只标的的全部行情与关联训练记录（不可恢复）"""
         sids = [int(r["id"]) for r in self.db.query(
@@ -166,6 +192,15 @@ class TradingService:
             self.db.kv_set("current_session", None)
         self.invalidate_cache()
         return {"symbol": symbol, "bars": int(n_bars), "sessions": len(sids)}
+
+    def delete_symbols(self, symbols: list[str]) -> dict:
+        """批量删除多只标的（管理数据窗口使用），返回合计结果"""
+        done = [self.delete_symbol(s) for s in symbols]
+        return {
+            "symbols": done,
+            "bars": sum(int(r["bars"]) for r in done),
+            "sessions": sum(int(r["sessions"]) for r in done),
+        }
 
     def import_batches(self, limit: int = 200) -> list[dict]:
         rows = self.db.query(
@@ -189,6 +224,11 @@ class TradingService:
             idx0 = next((i for i, b in enumerate(bars) if b.date >= start_date), 0)
         else:
             idx0 = 0
+        # 起点之前至少留 warmup 根历史（数据足够时）；否则图上只剩一两根 K 线，
+        # 会被拉伸成「很大一根」。老调用方传 start_index=0 时也不再出现这种情况。
+        keep = int(warmup or 0)
+        if keep > 0 and len(bars) >= keep + 3:
+            idx0 = max(idx0, keep)
         if end_date:
             idx1 = max((i for i, b in enumerate(bars) if b.date <= end_date), default=len(bars) - 1)
         else:

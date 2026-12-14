@@ -76,7 +76,8 @@ class DataManagerDialog(QtWidgets.QDialog):
         self.btn_refresh.clicked.connect(self.refresh)
         self.btn_delete = QtWidgets.QPushButton("删除选中标的…")
         self.btn_delete.setFixedHeight(24)
-        self.btn_delete.setToolTip("删除该标的的全部行情；如有关联训练记录也会一并删除")
+        self.btn_delete.setToolTip("删除选中标的的全部行情；如有关联训练记录也会一并删除\n"
+                                   "可按住 Ctrl / Shift 多选，或 Ctrl+A 全选")
         self.btn_delete.clicked.connect(self._delete_selected)
         self.btn_csv = QtWidgets.QPushButton("打开 CSV 目录")
         self.btn_csv.setFixedHeight(24)
@@ -91,14 +92,15 @@ class DataManagerDialog(QtWidgets.QDialog):
         # -------- 数据表 --------
         self.panel = TablePanel(self.HEADERS, self.WIDTHS)
         self.panel.table.setSelectionMode(
-            QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+            QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.panel.table.horizontalHeader().setStretchLastSection(False)
         self.panel.table.doubleClicked.connect(lambda *_: self._delete_selected())
         lay.addWidget(self.panel, 1)
 
         tip = QtWidgets.QLabel(
             "删除会同时移除该标的的行情与关联训练记录，无法恢复；"
-            "只想补数据请用「导入 CSV」（同日会覆盖）。")
+            "只想补数据请用「导入 CSV」（同日会覆盖）。\n"
+            "表格支持 Ctrl / Shift 多选、Ctrl+A 全选后一次性删除。")
         tip.setObjectName("dim")
         tip.setWordWrap(True)
         tip.setStyleSheet("padding:5px 10px;")
@@ -118,18 +120,41 @@ class DataManagerDialog(QtWidgets.QDialog):
         total = sum(int(r["n"]) for r in self._rows)
         self.lbl_info.setText(f"{len(self._rows)} 只标的 · {total:,} 根 K 线")
 
+    def _selected_rows(self) -> list[int]:
+        """表格里选中的所有行号（Ctrl / Shift 多选，按行去重排序）"""
+        model = self.panel.table.selectionModel()
+        rows = {i.row() for i in model.selectedRows()} if model else set()
+        if not rows and self.panel.table.currentRow() >= 0:
+            rows = {self.panel.table.currentRow()}
+        return sorted(r for r in rows if 0 <= r < len(self._rows))
+
     def _delete_selected(self) -> None:
-        row = self.panel.table.currentRow()
-        if not (0 <= row < len(self._rows)):
-            QtWidgets.QMessageBox.information(self, "未选择", "请先在表格里选中一只标的。")
+        rows = self._selected_rows()
+        if not rows:
+            QtWidgets.QMessageBox.information(
+                self, "未选择",
+                "请先在表格里选中一只或多只标的（按住 Ctrl / Shift 可多选）。")
             return
-        d = self._rows[row]
-        sym = d["symbol"]
-        name = f" {d['name']}" if d.get("name") else ""
-        msg = f"确定删除 {sym}{name} 的全部行情数据（{int(d['n']):,} 根）？"
-        if int(d["sessions"]):
-            msg += (f"\n\n⚠ 该标的有关联的 {int(d['sessions'])} 局训练记录，"
-                    f"删除后这些记录也会一并丢失，且无法恢复。")
+        targets = [self._rows[r] for r in rows]
+        if len(targets) == 1:
+            d = targets[0]
+            sym = d["symbol"]
+            name = f" {d['name']}" if d.get("name") else ""
+            msg = f"确定删除 {sym}{name} 的全部行情数据（{int(d['n']):,} 根）？"
+            if int(d["sessions"]):
+                msg += (f"\n\n⚠ 该标的有关联的 {int(d['sessions'])} 局训练记录，"
+                        f"删除后这些记录也会一并丢失，且无法恢复。")
+        else:
+            shown = "\n".join(
+                f"· {d['symbol']} {d.get('name') or ''}".rstrip() for d in targets[:8])
+            more = f"\n… 等共 {len(targets)} 只" if len(targets) > 8 else ""
+            sess = sum(int(d["sessions"]) for d in targets)
+            bars = sum(int(d["n"]) for d in targets)
+            msg = (f"确定删除以下 {len(targets)} 只标的的全部行情"
+                   f"（合计 {bars:,} 根）？\n\n{shown}{more}")
+            if sess:
+                msg += (f"\n\n⚠ 这些标的有关联的 {sess} 局训练记录，"
+                        f"删除后这些记录也会一并丢失，且无法恢复。")
         ans = QtWidgets.QMessageBox.question(
             self, "确认删除", msg,
             QtWidgets.QMessageBox.StandardButton.Yes
@@ -137,13 +162,17 @@ class DataManagerDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.StandardButton.No)
         if ans != QtWidgets.QMessageBox.StandardButton.Yes:
             return
-        res = self.svc.delete_symbol(sym)
+        if len(targets) == 1:
+            res = self.svc.delete_symbol(targets[0]["symbol"])
+            info = (f"{res['symbol']}：行情 {res['bars']:,} 根"
+                    + (f"，训练 {res['sessions']} 局" if res["sessions"] else "") + "。")
+        else:
+            res = self.svc.delete_symbols([d["symbol"] for d in targets])
+            info = (f"已删除 {len(res['symbols'])} 只标的：行情 {res['bars']:,} 根"
+                    + (f"，训练 {res['sessions']} 局" if res["sessions"] else "") + "。")
         self.refresh()
         self.data_changed.emit()
-        QtWidgets.QMessageBox.information(
-            self, "已删除",
-            f"{res['symbol']}：行情 {res['bars']:,} 根"
-            + (f"，训练 {res['sessions']} 局" if res["sessions"] else "") + "。")
+        QtWidgets.QMessageBox.information(self, "已删除", info)
 
     def keyPressEvent(self, ev: QtGui.QKeyEvent) -> None:
         if ev.key() == QtCore.Qt.Key.Key_Escape:

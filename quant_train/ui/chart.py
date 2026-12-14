@@ -478,14 +478,15 @@ class KLineChart(QtWidgets.QWidget):
         self.limit_items[0].setVisible(False)
         self.limit_items[1].setVisible(False)
 
-        # 视角：最新一根 K 线固定落在窗口中间；随机训练时左侧不暴露更早历史
+        # 视角：最新一根 K 线固定落在窗口中间；随机训练时左侧不暴露更早历史。
+        # 已揭示数据不足一个窗口时允许左侧出现空白（left 可为负），否则可视窗口
+        # 会缩得只剩一两根宽度，把单根 K 线拉成「巨大一根」。
         window = max(20, show_last)
         half = window // 2
         left = n - half
         if visible_from and visible_from > 0:
-            left = max(visible_from, left)
-        left = max(0, left)
-        right = 2 * n - left          # 以最新一根(n-1)为中心对称
+            left = max(visible_from, left)      # 左边界不得越过 warmup 限制
+        right = max(2 * n - left, left + window)   # 窗口至少 window 根宽
         self.p_sub.setXRange(left - 1, right, padding=0)
         self._auto_y()
         self._auto_sub_y()

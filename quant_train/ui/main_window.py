@@ -38,6 +38,81 @@ def _json_key(raw, key: str) -> str:
     return str(v.get(key) or "") if isinstance(v, dict) else str(raw)
 
 
+# ------------------------------------------------------------------ 标的选择
+class SymbolPicker(QtWidgets.QWidget):
+    """标的搜索 + 列表：代码/名称模糊过滤，列表里点选
+
+    库里标的多了以后纯下拉一屏几十条很难找；这里保留列表做辅助，
+    但可以先输入代码片段 / 名称关键字把范围缩小。
+    """
+
+    changed = QtCore.Signal()
+
+    def __init__(self, symbols: list[dict], parent=None):
+        super().__init__(parent)
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+        self.ed_search = QtWidgets.QLineEdit()
+        self.ed_search.setPlaceholderText("搜索代码 / 名称，如 600036、平安、银行")
+        self.ed_search.setClearButtonEnabled(True)
+        lay.addWidget(self.ed_search)
+        self.list = QtWidgets.QListWidget()
+        self.list.setAlternatingRowColors(True)
+        self.list.setMinimumHeight(150)
+        self.list.setMaximumHeight(210)
+        self.list.setSelectionMode(
+            QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self._symbols = symbols
+        for s in symbols:
+            name = f" {s['name']}" if s.get("name") and s["name"] != s["symbol"] else ""
+            item = QtWidgets.QListWidgetItem(
+                f"{s['symbol']}{name}　{s['n']} 根　{s['d0']} ~ {s['d1']}")
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, s["symbol"])
+            self.list.addItem(item)
+        lay.addWidget(self.list, 1)
+        self.ed_search.textChanged.connect(self._filter)
+        self.list.currentItemChanged.connect(self._on_current)
+        self.list.itemDoubleClicked.connect(lambda *_: self._on_current())
+        if symbols:
+            self.list.setCurrentRow(0)
+
+    def _filter(self, text: str) -> None:
+        tokens = [t for t in (text or "").strip().lower().split() if t]
+        first = None
+        for i, s in enumerate(self._symbols):
+            item = self.list.item(i)
+            hay = f"{s['symbol']} {s.get('name') or ''}".lower()
+            hit = all(t in hay for t in tokens)
+            item.setHidden(not hit)
+            if hit and first is None:
+                first = item
+        if first is not None:
+            cur = self.list.currentItem()
+            if cur is None or cur.isHidden():
+                self.list.setCurrentItem(first)      # 自动选中第一条匹配
+        elif tokens:
+            self.list.setCurrentItem(None)
+
+    def _on_current(self, *_a) -> None:
+        self.changed.emit()
+
+    def current_symbol(self) -> str | None:
+        item = self.list.currentItem()
+        if item is None or item.isHidden():
+            return None
+        return item.data(QtCore.Qt.ItemDataRole.UserRole)
+
+    def set_current_symbol(self, symbol: str) -> None:
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            if item.data(QtCore.Qt.ItemDataRole.UserRole) == symbol:
+                item.setHidden(False)
+                self.list.setCurrentItem(item)
+                self.list.scrollToItem(item)
+                return
+
+
 # ------------------------------------------------------------------ 新建会话
 class NewSessionDialog(QtWidgets.QDialog):
     """新建训练：支持「随机训练」与「指定标的」两种模式"""
@@ -83,26 +158,27 @@ class NewSessionDialog(QtWidgets.QDialog):
             "随机训练：起点之后至少保留这么多交易日")
         lay.addRow("训练长度", self.cb_len)
 
-        self.cb_symbol = QtWidgets.QComboBox()
+        # 标的选择：搜索框 + 列表（库里标的多了纯下拉很难找）
         self._symbols = svc.symbols()
-        for s in self._symbols:
-            name = f" {s['name']}" if s.get("name") and s["name"] != s["symbol"] else ""
-            self.cb_symbol.addItem(f"{s['symbol']}{name}　{s['n']} 根　{s['d0']} ~ {s['d1']}",
-                                   s["symbol"])
-        lay.addRow("标的", self.cb_symbol)
+        self._sym_index = {s["symbol"]: s for s in self._symbols}
+        self.picker = SymbolPicker(self._symbols)
+        lay.addRow("标的", self.picker)
 
         self.ed_start = QtWidgets.QDateEdit()
         self.ed_start.setCalendarPopup(True)
         self.ed_start.setDisplayFormat("yyyy-MM-dd")
-        self.ed_start.setToolTip("点击右侧日历图标选择开始日期")
+        self.ed_start.setToolTip("点击右侧日历图标选择开始日期\n"
+                                 "最早只能选到「之前仍保留起始K线数」的那一天")
         self.ed_end = QtWidgets.QDateEdit()
         self.ed_end.setCalendarPopup(True)
         self.ed_end.setDisplayFormat("yyyy-MM-dd")
         self.ed_end.setToolTip("点击右侧日历图标选择结束日期")
-        self.cb_symbol.currentIndexChanged.connect(self._sync_range)
+        self.picker.changed.connect(self._on_symbol_changed)
         lay.addRow("开始日期", self.ed_start)
         lay.addRow("结束日期", self.ed_end)
-        self._sync_range()
+        # 随机训练用不到的控件（标的选择 / 日期），切到随机模式时整行隐藏
+        self._manual_rows = [self.picker, self.ed_start, self.ed_end]
+        self._on_symbol_changed()
 
         self.sp_cash = QtWidgets.QDoubleSpinBox()
         self.sp_cash.setRange(1000, 1e9)
@@ -139,13 +215,25 @@ class NewSessionDialog(QtWidgets.QDialog):
 
         self.cb_mode.currentIndexChanged.connect(self._sync_mode)
         self.cb_len.currentIndexChanged.connect(self._apply_length)
+        self.cb_warmup.currentIndexChanged.connect(self._on_warmup_changed)
         self.ed_start.dateChanged.connect(lambda _: self._apply_length())
         self._sync_mode()
+        if not force_random:
+            self.picker.ed_search.setFocus()
+
+    def _set_rows_visible(self, widgets: list, visible: bool) -> None:
+        """QFormLayout 里成对隐藏 label + 控件（找不到 label 时只隐藏控件）"""
+        lay = self.layout()
+        for w in widgets:
+            w.setVisible(visible)
+            label = lay.labelForField(w) if lay is not None else None
+            if isinstance(label, QtWidgets.QLabel):
+                label.setVisible(visible)
 
     def _sync_mode(self) -> None:
         random_mode = self.cb_mode.currentData() == "random"
-        for w in (self.cb_symbol, self.ed_start):
-            w.setEnabled(not random_mode)
+        # 随机训练的标的是随机抽的，完全不显示「标的 / 开始日期 / 结束日期」三行
+        self._set_rows_visible(self._manual_rows, not random_mode)
         if random_mode and self._length_months() <= 0:
             self.cb_len.setCurrentIndex(2)      # 随机模式不能用「自定义」→ 默认 3 个月
         label = self.layout().labelForField(self.cb_len)
@@ -173,7 +261,7 @@ class NewSessionDialog(QtWidgets.QDialog):
         self.ed_end.setEnabled(months <= 0)
         if months <= 0:
             return
-        sym = self.cb_symbol.currentData()
+        sym = self.picker.current_symbol()
         if not sym:
             return
         start = self.ed_start.date().toString("yyyy-MM-dd")
@@ -181,36 +269,87 @@ class NewSessionDialog(QtWidgets.QDialog):
         if not end:
             return
         d = QtCore.QDate.fromString(end, "yyyy-MM-dd")
-        if d.isValid():
+        if d.isValid() and d > self.ed_start.date():
             self.ed_end.blockSignals(True)
             self.ed_end.setDate(d)
             self.ed_end.blockSignals(False)
 
-    def _sync_range(self) -> None:
-        """切换标的后把日期范围限定在该标的已有行情内"""
-        i = self.cb_symbol.currentIndex()
-        if not (0 <= i < len(self._symbols)):
+    def _warmup_days(self) -> int:
+        try:
+            return int(self.cb_warmup.currentData() or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _min_start_date(self, sym: str) -> QtCore.QDate:
+        """开始日期下限：保证起点之前还留着「起始K线数」那么多历史"""
+        s = self._sym_index.get(sym) or {}
+        raw = self.svc.warmup_date(sym, self._warmup_days()) or s.get("d0", "")
+        d = QtCore.QDate.fromString(str(raw), "yyyy-MM-dd")
+        if not d.isValid():
+            d = QtCore.QDate.fromString(str(s.get("d0", "")), "yyyy-MM-dd")
+        return d
+
+    def _on_symbol_changed(self) -> None:
+        """换标的：日期限定在该标的行情内，起点默认取最近约 250 个交易日
+
+        默认起点以前是标的最早一天，导致开局只揭开 1 根 K 线、图上是一根巨大的蜡烛；
+        现在默认落在数据后段，并保证起点前仍有「起始K线数」根历史。
+        """
+        sym = self.picker.current_symbol()
+        if not sym:
             return
-        s = self._symbols[i]
-        d0 = QtCore.QDate.fromString(s["d0"], "yyyy-MM-dd")
-        d1 = QtCore.QDate.fromString(s["d1"], "yyyy-MM-dd")
-        if not d0.isValid() or not d1.isValid():
+        s = self._sym_index.get(sym) or {}
+        d1 = QtCore.QDate.fromString(str(s.get("d1", "")), "yyyy-MM-dd")
+        if not d1.isValid():
             return
-        for ed, value in ((self.ed_start, d0), (self.ed_end, d1)):
+        dmin = self._min_start_date(sym)
+        if not dmin.isValid():
+            dmin = QtCore.QDate.fromString(str(s.get("d0", "")), "yyyy-MM-dd")
+        raw = self.svc.default_start_date(sym, self._warmup_days(), 250) or s.get("d0", "")
+        start = QtCore.QDate.fromString(str(raw), "yyyy-MM-dd")
+        if not start.isValid() or start < dmin:
+            start = dmin
+        for ed in (self.ed_start, self.ed_end):
             ed.blockSignals(True)
-            ed.setDateRange(d0, d1)
-            ed.setDate(value)
+            ed.setDateRange(dmin, d1)
             ed.blockSignals(False)
+        self.ed_start.blockSignals(True)
+        self.ed_start.setDate(start)
+        self.ed_start.blockSignals(False)
+        self.ed_end.blockSignals(True)
+        self.ed_end.setDate(d1)
+        self.ed_end.blockSignals(False)
+        self._apply_length()
+
+    def _on_warmup_changed(self) -> None:
+        """起始K线数变化：抬高开始日期的下限，历史不够的日期不再可选"""
+        sym = self.picker.current_symbol()
+        if not sym:
+            return
+        dmin = self._min_start_date(sym)
+        if not dmin.isValid():
+            return
+        self.ed_start.blockSignals(True)
+        self.ed_start.setMinimumDate(dmin)
+        if self.ed_start.date() < dmin:
+            self.ed_start.setDate(dmin)
+        self.ed_start.blockSignals(False)
         self._apply_length()
 
     def accept(self) -> None:
-        if self.cb_mode.currentData() == "manual" and self.ed_end.date() <= self.ed_start.date():
-            QtWidgets.QMessageBox.warning(
-                self, "日期无效",
-                "结束日期必须晚于开始日期。\n"
-                "若已选择训练长度，请换一个更早的开始日期或更短的长度，"
-                "或把「训练长度」改为「自定义」后手动选结束日期。")
-            return
+        if self.cb_mode.currentData() == "manual":
+            if not self.picker.current_symbol():
+                QtWidgets.QMessageBox.warning(
+                    self, "未选择标的",
+                    "请先在搜索框输入代码 / 名称，再在下面的列表里点选一只标的。")
+                return
+            if self.ed_end.date() <= self.ed_start.date():
+                QtWidgets.QMessageBox.warning(
+                    self, "日期无效",
+                    "结束日期必须晚于开始日期。\n"
+                    "若已选择训练长度，请换一个更早的开始日期或更短的长度，"
+                    "或把「训练长度」改为「自定义」后手动选结束日期。")
+                return
         super().accept()
 
     def values(self) -> dict:
@@ -218,7 +357,7 @@ class NewSessionDialog(QtWidgets.QDialog):
             "mode": self.cb_mode.currentData(),
             "warmup": int(self.cb_warmup.currentData()),
             "min_days": (self._length_months() or 3) * 21,
-            "symbol": self.cb_symbol.currentData(),
+            "symbol": self.picker.current_symbol(),
             "start_date": self.ed_start.date().toString("yyyy-MM-dd"),
             "end_date": self.ed_end.date().toString("yyyy-MM-dd"),
             "initial_cash": self.sp_cash.value(),
@@ -696,23 +835,43 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "创建失败", str(exc))
 
     def on_import(self) -> None:
-        """导入单个日线 CSV（一次一只股票）
+        """导入日线 CSV：一次可选 1~10 个文件（多选后逐个导入并汇总结果）
 
-        目录批量导入已移除：数据量大时会在 UI 线程里长时间占满内存把程序拖死；
-        需要批量入库请直接用 `python tools/seed.py`。
+        再多的批量入库请直接用 `python tools/seed.py`：在 UI 线程里一次导入
+        几十上百个文件会把程序卡死，所以这里限制单批最多 10 个。
         """
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, "选择 CSV 文件（单个）", str(config.CSV_DIR), "CSV 文件 (*.csv)")
-        if not path:
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "选择 CSV 文件（1~10 个，可多选）", str(config.CSV_DIR), "CSV 文件 (*.csv)")
+        if not paths:
             return
-        res = import_csv(self.db, path)
-        msg = res.summary()
-        if res.errors:
-            msg += "\n  " + "\n  ".join(res.errors[:5])
-        if res.warnings:
-            msg += "\n  ! " + "\n  ! ".join(res.warnings[:3])
+        if len(paths) > 10:
+            QtWidgets.QMessageBox.information(
+                self, "一次最多 10 个",
+                f"共选择了 {len(paths)} 个文件，本次只导入前 10 个。\n"
+                "更多文件请分批导入，或用 python tools/seed.py 批量入库。")
+            paths = paths[:10]
+        lines: list[str] = []
+        ok_n = fail_n = 0
+        for p in paths:
+            try:
+                res = import_csv(self.db, p)
+            except Exception as exc:                     # noqa: BLE001 - 单个文件失败不影响其它
+                lines.append(f"✗ {Path(p).name}：{exc}")
+                fail_n += 1
+                continue
+            if res.ok:
+                ok_n += 1
+                lines.append(f"✓ {Path(p).name}　{res.summary()}")
+            else:
+                fail_n += 1
+                lines.append(f"✗ {Path(p).name}　{res.summary()}")
+            for e in res.errors[:2]:
+                lines.append(f"    {e}")
+            for w in res.warnings[:2]:
+                lines.append(f"    ! {w}")
         self.svc.invalidate_cache()
-        QtWidgets.QMessageBox.information(self, "导入结果", msg)
+        head = f"共 {len(paths)} 个文件：成功 {ok_n} 个，失败 {fail_n} 个"
+        QtWidgets.QMessageBox.information(self, "导入结果", "\n".join([head, ""] + lines))
         self.refresh_all(rebuild_chart=True)
 
     def on_order(self, side: str, qty: int) -> None:
@@ -863,7 +1022,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def on_export_txt(self) -> None:
         """唯一的导出入口：一局训练的操作记录 TXT（决策 + 成交 + 复盘）
 
-        直接写入 data/export/{代码_名称}/{当日日期}/，不弹对话框；导出后打开所在目录。
+        直接写入 data/export/{日期}/{时间}/{代码_名称}/，不弹对话框；导出后打开所在目录。
         """
         st = self.svc.state()
         if st is None:

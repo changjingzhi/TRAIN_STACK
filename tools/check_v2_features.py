@@ -43,13 +43,15 @@ def main() -> int:
     sid = svc.create_session(sym, start_index=min(300, 120), warmup=45)
     svc.set_current_session(sid)
 
-    # 1. 导出目录：{根}/{时间戳}/{代码_名称}/
+    # 1. 导出目录：{根}/{日期 YYYY-MM-DD}/{时间 HH-MM-SS}/{代码_名称}/
     d1 = session_export_dir(db, sid, tmp / "export")
-    stamp = re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}(_\d+)?", d1.parent.name)
-    check("导出目录第一层是时间戳", stamp is not None, str(d1))
-    check("导出目录第二层是股票", d1.name.startswith(sym), d1.name)
+    check("导出目录第一层是日期",
+          re.fullmatch(r"\d{4}-\d{2}-\d{2}", d1.parent.parent.name) is not None, str(d1))
+    check("导出目录第二层是时间",
+          re.fullmatch(r"\d{2}-\d{2}-\d{2}(_\d+)?", d1.parent.name) is not None, str(d1))
+    check("导出目录第三层是股票", d1.name.startswith(sym), d1.name)
     d2 = session_export_dir(db, sid, tmp / "export")
-    check("连续导出不覆盖", d1.parent != d2.parent, f"{d1.parent} vs {d2.parent}")
+    check("连续导出不覆盖", d1 != d2, f"{d1} vs {d2}")
 
     # 2. 评估门禁
     check("新会话当天未评估", not svc.has_review(), "has_review 应为 False")
@@ -89,6 +91,15 @@ def main() -> int:
     after = db.query_one("SELECT COUNT(*) n FROM bars WHERE symbol=?", (target,))["n"]
     check("删除标的行情", before > 0 and after == 0, f"{before} -> {after}")
     check("删除后不再出现在列表", target not in [s["symbol"] for s in svc.symbols()])
+
+    # 5. 批量删除（管理数据窗口的多选删除）
+    remain = [s["symbol"] for s in svc.symbols() if s["symbol"] != sym][:2]
+    if len(remain) == 2:
+        res = svc.delete_symbols(remain)
+        check("批量删除返回合计", len(res["symbols"]) == 2 and res["bars"] > 0,
+              str(res["bars"]))
+        left = {s["symbol"] for s in svc.symbols()}
+        check("批量删除后都不在列表", not (set(remain) & left), str(remain))
 
     db.close()
     print("=" * 50)
