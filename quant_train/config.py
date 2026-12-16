@@ -72,7 +72,4 @@ def default_settings() -> dict:
         "wait_enabled": True,
         "fill_model": DEFAULT_FILL_MODEL,
         "initial_cash": INITIAL_CASH,
-        "max_position_pct": 1.0,     # 单票最大仓位
-        "color_scheme": "cn",        # cn = 红涨绿跌
-        "adjust": "qfq",
     }

@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import csv
 import os
 import sys
 import tempfile
@@ -23,7 +24,8 @@ sys.path.insert(0, str(ROOT))
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from quant_train.db import Database
-from quant_train.downloader import DownloadResult, history_rows, write_daily_csv
+from quant_train.downloader import (INDEX_CSV_HEADER, INDEX_DEFS, DownloadResult,
+                                    history_rows, index_rows, write_daily_csv)
 from quant_train.importer import import_csv
 from quant_train.service import TradingService
 from quant_train.ui import download_dialog as dlg_mod
@@ -154,9 +156,37 @@ def main() -> int:
                               path=str(path), rows=len(body),
                               start=body[0][1], end=body[-1][1])
 
+    index_calls: list[str] = []
+
+    def fake_index_download(bs, idx, start, end, outdir=None):
+        index_calls.append(idx.symbol)
+        time.sleep(0.05)
+        raw, d, price, i = [], datetime(2020, 1, 2), 3000.0, 0
+        while len(raw) < 80:
+            if d.weekday() < 5:
+                i += 1
+                c = round(price * (1.001 if i % 5 < 3 else 0.999), 2)
+                raw.append([f"{d:%Y-%m-%d}", f"{price:.2f}",
+                            f"{max(price, c) + 1:.2f}", f"{min(price, c) - 1:.2f}",
+                            f"{c:.2f}", f"{price:.2f}", "1000000", "100000000", "0.1"])
+                price = c
+            d += timedelta(days=1)
+        body = index_rows(idx, raw)
+        path = Path(outdir) / f"{idx.symbol}_1d.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(INDEX_CSV_HEADER)
+            w.writerows(body)
+        return DownloadResult(symbol=idx.symbol, name=idx.name, path=str(path),
+                              rows=len(body), added=len(body), start=body[0][1],
+                              end=body[-1][1], kind="index")
+
     orig_session, orig_download = dlg_mod.BaostockSession, dlg_mod.download_symbol
+    orig_index_download = dlg_mod.download_index_symbol
     dlg_mod.BaostockSession = FakeSession
     dlg_mod.download_symbol = fake_download
+    dlg_mod.download_index_symbol = fake_index_download
     try:
         dlg.ed_codes.setPlainText("600519 000858")
         dlg.ed_start.setDate(QtCore.QDate(2020, 1, 2))
@@ -243,9 +273,45 @@ def main() -> int:
               {"600519.SH", "000858.SZ", "000333.SZ"} <= set(picked), str(picked))
         nd.close()
         nd.deleteLater()
+
+        # ---------------- 更新大盘指数（后台线程 + 自动导入 + 标记 INDEX） ----------------
+        win.open_download_dialog()
+        app.processEvents()
+        check("更新前未导入指数", not svc.index_symbols(), str(svc.index_symbols()))
+        dlg.btn_index.click()
+        app.processEvents()
+        check("点击更新大盘指数后进入后台线程",
+              dlg.is_running() and not dlg.btn_index.isEnabled()
+              and not dlg.btn_start.isEnabled())
+        deadline = time.time() + 15
+        while (dlg.is_running() or dlg._index_worker is not None) and time.time() < deadline:
+            app.processEvents(QtCore.QEventLoop.ProcessEventsFlag.AllEvents, 50)
+            time.sleep(0.01)
+        for _ in range(5):
+            app.processEvents()
+        check("四个指数增量更新并入库",
+              len(index_calls) == len(INDEX_DEFS) and len(svc.index_symbols()) == 4,
+              f"{index_calls} / {svc.index_symbols()}")
+        check("指数不入训练股票池",
+              not ({x.symbol for x in INDEX_DEFS} & {s["symbol"] for s in svc.symbols()}),
+              str([s["symbol"] for s in svc.symbols()]))
+        check("指数日志与汇总正确",
+              "大盘指数更新完成" in dlg.log.toPlainText()
+              and "成功 4 个" in dlg.lbl_status.text(), dlg.lbl_status.text())
+        check("主窗口提示指数更新完成",
+              "大盘指数更新完成" in win.status_label.text(), win.status_label.text())
+        check("指数日期标签已刷新",
+              "大盘指数已入库到" in dlg.lbl_index.text()
+              and "2020-" in dlg.lbl_index.text(), dlg.lbl_index.text())
+        mkt_text = win.review_panel.lbl_market.text()
+        check("更新后评估面板显示当天大盘（非过期）",
+              "沪深300" in mkt_text and "未更新" not in mkt_text, mkt_text)
+        check("指数更新结束后控件恢复可用",
+              dlg.btn_index.isEnabled() and dlg.btn_start.isEnabled())
     finally:
         dlg_mod.BaostockSession = orig_session
         dlg_mod.download_symbol = orig_download
+        dlg_mod.download_index_symbol = orig_index_download
 
     win.close()
     app.processEvents()

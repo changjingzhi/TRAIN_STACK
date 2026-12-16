@@ -94,7 +94,6 @@ class DataManagerDialog(QtWidgets.QDialog):
         self.panel.table.setSelectionMode(
             QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.panel.table.horizontalHeader().setStretchLastSection(False)
-        self.panel.table.doubleClicked.connect(lambda *_: self._delete_selected())
         lay.addWidget(self.panel, 1)
 
         tip = QtWidgets.QLabel(

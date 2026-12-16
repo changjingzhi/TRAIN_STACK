@@ -542,6 +542,134 @@ def test_downloader():
     db.close()
 
 
+def test_index_and_summary():
+    section("大盘指数：增量合并 / INDEX 标记 / 过期提示 / 结算汇总")
+    from datetime import datetime, timedelta
+    from quant_train import downloader
+
+    tmp = Path(tempfile.mkdtemp(prefix="qt_idx_"))
+
+    def raw_rows(n: int) -> list[list[str]]:
+        rows, d, price, i = [], datetime(2023, 1, 2), 1000.0, 0
+        while len(rows) < n:
+            if d.weekday() < 5:
+                i += 1
+                c = round(price * (1.003 if i % 4 < 2 else 0.997), 2)
+                o = price
+                rows.append([f"{d:%Y-%m-%d}", f"{o:.2f}", f"{max(o, c) * 1.004:.2f}",
+                             f"{min(o, c) * 0.996:.2f}", f"{c:.2f}", f"{price:.2f}",
+                             "100000", "100000000", "0.3"])
+                price = c
+            d += timedelta(days=1)
+        return rows
+
+    class FakeRS:
+        def __init__(self, rows):
+            self.error_code = "0"
+            self.error_msg = ""
+            self.fields = downloader.INDEX_FIELDS
+            self._rows = list(rows)
+            self._i = -1
+
+        def next(self):
+            self._i += 1
+            return self._i < len(self._rows)
+
+        def get_row_data(self):
+            return self._rows[self._i]
+
+    class FakeBS:
+        def __init__(self, rows):
+            self.rows = rows
+            self.calls: list[tuple] = []
+
+        def query_history_k_data_plus(self, code, fields, start_date, end_date,
+                                      frequency, adjustflag):
+            self.calls.append((code, start_date, end_date, adjustflag))
+            return FakeRS([r for r in self.rows if start_date <= r[0] <= end_date])
+
+    idx = downloader.INDEX_DEFS[0]
+    all_rows = raw_rows(40)
+    fake = FakeBS(all_rows)
+    outdir = tmp / "csv"
+    r1 = downloader.download_index_symbol(fake, idx, "2023-01-01", "2023-03-31", outdir)
+    check("指数首次下载成功（15 列 CSV）",
+          r1.ok and r1.rows == 40 and r1.added == 40 and r1.kind == "index",
+          f"{r1.rows} {r1.added} {r1.error}")
+    check("指数查询使用不复权（adjustflag=3）",
+          fake.calls and fake.calls[-1][3] == "3", str(fake.calls[-1:]))
+    r2 = downloader.download_index_symbol(fake, idx, "2023-01-01", "2023-03-31", outdir)
+    check("指数重复下载已是最新（新增 0）",
+          r2.ok and r2.added == 0 and r2.rows == 40, f"{r2.added} {r2.error}")
+
+    csv_path = Path(r1.path)
+    header = csv_path.read_text(encoding="utf-8-sig").splitlines()[0]
+    check("指数 CSV 表头正确",
+          header == ",".join(downloader.INDEX_CSV_HEADER), header)
+
+    db = make_db()
+    db_tmp = Path(db.path).parent
+    res = import_csv(db, csv_path, default_adjust="none")
+    downloader.mark_index_board(db, idx.symbol, idx.name)
+    check("指数导入后标记 board=INDEX",
+          res.ok and res.rows_ok == 40
+          and db.query_one("SELECT board FROM instruments WHERE symbol=?",
+                           (idx.symbol,))["board"] == "INDEX",
+          str(res.errors[:1]))
+
+    # 个股 80 根（2023-01-02 起），指数只到第 40 根 → 交易日晚于指数时为过期
+    write_csv(db_tmp / "600110.SH_1d.csv", _synth_rows(80))
+    import_csv(db, db_tmp / "600110.SH_1d.csv")
+    svc = TradingService(db)
+    check("指数不进入训练股票池",
+          idx.symbol not in [s["symbol"] for s in svc.symbols()])
+    check("index_range 返回指数范围",
+          svc.index_range()[1] == all_rows[-1][0], str(svc.index_range()))
+
+    sid = svc.create_session("600110.SH", start_index=60, warmup=20)
+    svc.set_current_session(sid)
+    st = svc.state()
+    mkt = svc.market_index(st.cursor_date)
+    check("指数落后于交易日时标记过期",
+          mkt is not None and mkt["stale"] is True
+          and "未更新" in mkt["text"] and mkt["date"] == all_rows[-1][0],
+          str(mkt and {k: mkt[k] for k in ("date", "stale", "text")}))
+
+    # 收盘后指数更新到与个股同期 → 不再过期
+    fake2 = FakeBS(raw_rows(80))
+    r3 = downloader.download_index_symbol(fake2, idx, "2023-01-01", "2023-12-31", outdir)
+    import_csv(db, r3.path, default_adjust="none")
+    downloader.mark_index_board(db, idx.symbol, idx.name)
+    svc.invalidate_cache()
+    mkt2 = svc.market_index(st.cursor_date)
+    check("指数更新到当天后不再过期",
+          r3.ok and r3.rows == 80 and mkt2 is not None
+          and mkt2["stale"] is False and "未更新" not in mkt2["text"],
+          str(mkt2 and {k: mkt2[k] for k in ("date", "stale")}))
+
+    # 结算汇总：买入持有对比 / 收益率 / 进度
+    summ = svc.session_summary()
+    check("结算汇总：初始状态",
+          summ is not None and summ["progress"][0] == 1
+          and abs(summ["buy_hold_pct"]) < 1e-9
+          and abs(summ["return_pct"]) < 1e-9
+          and summ["avg_holding_days"] is None,
+          str(summ and {k: summ[k] for k in ("progress", "buy_hold_pct")}))
+    svc.place_order("buy", 100)
+    svc.advance()
+    st2 = svc.state()
+    bars = svc.load_bars("600110.SH")
+    expect_bh = (bars[61].close / bars[60].close - 1) * 100
+    summ2 = svc.session_summary()
+    check("结算汇总：买入持有与进度同步",
+          summ2 is not None and summ2["progress"][0] == 2
+          and abs(summ2["buy_hold_pct"] - expect_bh) < 1e-6
+          and summ2["equity"] == svc.stats()["equity"],
+          f"{summ2 and summ2['buy_hold_pct']} vs {expect_bh}")
+    check("结算汇总：无此局返回 None", svc.session_summary(999999) is None)
+    db.close()
+
+
 def test_import_valuation():
     section("导入：股票名称与估值字段")
     db = make_db()
@@ -598,7 +726,8 @@ def test_import_real_file():
 def main():
     tests = [test_rules, test_matcher, test_import, test_session_flow, test_gate,
              test_random_session, test_export, test_signals, test_holding_days,
-             test_downloader, test_import_valuation, test_import_real_file]
+             test_downloader, test_index_and_summary, test_import_valuation,
+             test_import_real_file]
     for t in tests:
         try:
             t()

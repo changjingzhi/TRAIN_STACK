@@ -459,50 +459,6 @@ class TablePanel(QtWidgets.QWidget):
                 self.table.setItem(r, c, item)
 
 
-class StatsPanel(QtWidgets.QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(6, 6, 6, 6)
-        lay.setSpacing(3)
-        self.labels: dict[str, QtWidgets.QLabel] = {}
-        fields = [("initial", "初始资金"), ("equity", "总资产"), ("return_pct", "收益率"),
-                  ("win_rate", "胜率"),
-                  ("trades", "完成交易"), ("profit_factor", "盈亏比"), ("realized", "已实现盈亏"),
-                  ("max_drawdown", "最大回撤"), ("days", "训练天数")]
-        for key, title in fields:
-            row = QtWidgets.QHBoxLayout()
-            lb = QtWidgets.QLabel(title)
-            lb.setObjectName("dim")
-            lb.setFixedWidth(70)
-            val = QtWidgets.QLabel("—")
-            val.setStyleSheet("font-size: 13px; font-weight: 600;")
-            row.addWidget(lb)
-            row.addWidget(val, 1)
-            lay.addLayout(row)
-            self.labels[key] = val
-        lay.addStretch(1)
-
-    def update_stats(self, s: dict) -> None:
-        if not s:
-            return
-        pf = s.get("profit_factor", 0)
-        self.labels["initial"].setText(f"¥ {s.get('initial', 0):,.2f}")
-        self.labels["equity"].setText(f"¥ {s.get('equity', 0):,.2f}")
-        rp = s.get("return_pct", 0)
-        self.labels["return_pct"].setText(f"{rp:+.2f}%")
-        self.labels["return_pct"].setStyleSheet(
-            f"font-size:13px; font-weight:600; color:{'#f6465d' if rp >= 0 else '#0ecb81'};")
-        self.labels["win_rate"].setText(f"{s.get('win_rate', 0):.1f}%"
-                                        f"（{s.get('wins', 0)}胜/{s.get('losses', 0)}负）")
-        self.labels["trades"].setText(f"{s.get('trades', 0)} 笔")
-        self.labels["profit_factor"].setText(
-            "∞" if pf == float("inf") else f"{pf:.2f}")
-        self.labels["realized"].setText(f"{s.get('realized', 0):+,.2f}")
-        self.labels["max_drawdown"].setText(f"{s.get('max_drawdown', 0):.2f}%")
-        self.labels["days"].setText(f"{s.get('days', 0)} 天")
-
-
 class ReviewPanel(QtWidgets.QWidget):
     """当前评估：常驻面板，不弹窗
 
@@ -538,6 +494,11 @@ class ReviewPanel(QtWidgets.QWidget):
         self.btn_save.setFixedHeight(24)
         self.btn_save.setToolTip("保存今日评估后才能买入（每天都要先评估）")
         top.addWidget(self.btn_save)
+        self.btn_summary = QtWidgets.QPushButton("结算")
+        self.btn_summary.setFixedSize(50, 24)
+        self.btn_summary.setToolTip(
+            "查看本局业绩结算（收益率 / 胜率 / 最大回撤 / 买入持有对比）")
+        top.addWidget(self.btn_summary)
         self.btn_export = QtWidgets.QPushButton("导出")
         self.btn_export.setFixedSize(64, 24)
         self.btn_export.setToolTip("导出决策 / 成交 / 评估 / 报告")
@@ -660,13 +621,18 @@ class ReviewPanel(QtWidgets.QWidget):
         self.reset_form()
 
     # ------------------------------------------------------------ 程序研判
-    def set_market(self, text: str, pct: float | None = None) -> None:
-        """当天大盘状态（指数行情已导入时显示）"""
+    def set_market(self, text: str, pct: float | None = None,
+                   stale: bool = False) -> None:
+        """当天大盘状态（指数行情已导入时显示）；过期时用黄色提醒"""
         if not text:
-            self.lbl_market.setText("大盘：未导入指数数据（python/fetch_index.py 下载）")
+            self.lbl_market.setText(
+                "大盘：未导入指数数据（可在「下载行情」点「更新大盘指数」）")
             self.lbl_market.setStyleSheet("color:#848e9c; font-size:12px;")
             return
-        color = "#f6465d" if (pct or 0) >= 0 else "#0ecb81"
+        if stale:
+            color = "#f0b90b"
+        else:
+            color = "#f6465d" if (pct or 0) >= 0 else "#0ecb81"
         self.lbl_market.setText("大盘：" + text)
         self.lbl_market.setStyleSheet(
             f"color:{color}; font-size:12px; font-weight:600;")

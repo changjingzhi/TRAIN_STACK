@@ -17,6 +17,7 @@ import csv
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from . import config
@@ -158,13 +159,13 @@ def _query_history(bs, bs_code: str, start: str, end: str) -> list[list[str]]:
     return rows
 
 
-def _with_retry(fn, *args) -> list[list[str]]:
-    """空结果也视为失败并重试（baostock 网络异常只返回空、不抛异常）"""
+def _with_retry(fn, *args, allow_empty: bool = False) -> list[list[str]]:
+    """默认空结果也视为失败并重试（baostock 网络异常只返回空、不抛异常）"""
     last: Exception | None = None
     for attempt in range(1, MAX_RETRY + 1):
         try:
             rows = fn(*args)
-            if not rows:
+            if not rows and not allow_empty:
                 raise RuntimeError("返回数据为空")
             return rows
         except Exception as exc:  # noqa: BLE001
@@ -269,6 +270,8 @@ class DownloadResult:
     start: str = ""
     end: str = ""
     error: str = ""
+    kind: str = "stock"      # stock = 个股；index = 大盘指数
+    added: int = 0             # 本次实际新增的行数（指数增量用）
 
     @property
     def ok(self) -> bool:
@@ -310,3 +313,138 @@ def download_symbol(bs, symbol: str, start: str, end: str,
     except Exception as exc:  # noqa: BLE001
         res.error = str(exc)
         return res
+
+
+# ---------------------------------------------------------------- 大盘指数
+INDEX_FIELDS = ["date", "open", "high", "low", "close", "preclose", "volume",
+                "amount", "pctChg"]
+INDEX_CSV_HEADER = ["symbol", "date", "open", "high", "low", "close", "volume",
+                    "amount", "preclose", "pct_chg", "adjust", "source", "name",
+                    "is_st", "tradestatus"]
+
+
+@dataclass(frozen=True)
+class IndexDef:
+    bs_code: str
+    symbol: str
+    name: str
+
+
+INDEX_DEFS: tuple[IndexDef, ...] = (
+    IndexDef("sh.000300", "000300.SH", "沪深300"),
+    IndexDef("sh.000001", "000001.SH", "上证指数"),
+    IndexDef("sz.399001", "399001.SZ", "深证成指"),
+    IndexDef("sz.399006", "399006.SZ", "创业板指"),
+)
+
+
+def _query_index_history(bs, bs_code: str, start: str, end: str) -> list[list[str]]:
+    rs = bs.query_history_k_data_plus(
+        bs_code, ",".join(INDEX_FIELDS), start_date=start, end_date=end,
+        frequency="d", adjustflag="3")
+    if getattr(rs, "error_code", "1") != "0":
+        raise RuntimeError(f"查询失败：{getattr(rs, 'error_msg', '未知错误')}")
+    rows: list[list[str]] = []
+    while rs.next():
+        rows.append(rs.get_row_data())
+    return rows
+
+
+def index_rows(idx: IndexDef, raw_rows: list[list[str]]) -> list[list[str]]:
+    """baostock 指数行 -> 指数 CSV 行（15 列，adjust=none，source=baostock_index）"""
+    out: list[list[str]] = []
+    for raw in raw_rows:
+        if len(raw) < len(INDEX_FIELDS):
+            continue
+        d = dict(zip(INDEX_FIELDS, raw))
+        day = (d.get("date") or "").strip()
+        close = (d.get("close") or "").strip()
+        if not day or not close:
+            continue
+        try:
+            if float(close) <= 0:
+                continue
+        except ValueError:
+            continue
+        out.append([idx.symbol, day, d.get("open") or "", d.get("high") or "",
+                    d.get("low") or "", close, d.get("volume") or "0",
+                    d.get("amount") or "", d.get("preclose") or "",
+                    d.get("pctChg") or "", "none", "baostock_index", idx.name,
+                    "0", "1"])
+    return out
+
+
+def _read_index_rows(path: Path) -> list[list[str]]:
+    if not path.exists():
+        return []
+    try:
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+    except (OSError, UnicodeDecodeError):
+        return []
+    if len(rows) <= 1:
+        return []
+    header = [h.strip().lower() for h in rows[0]]
+    if "date" not in header:
+        return []
+    i_date = header.index("date")
+    return [r for r in rows[1:] if len(r) > i_date and r[i_date]]
+
+
+def download_index_symbol(bs, idx: IndexDef, start: str, end: str,
+                          outdir: str | Path | None = None) -> DownloadResult:
+    """增量下载单个大盘指数（日线、不复权）：从已有 CSV 最后日期+1 下载并合并"""
+    res = DownloadResult(symbol=idx.symbol, name=idx.name, kind="index")
+    try:
+        folder = Path(outdir) if outdir else config.CSV_DIR
+        path = folder / f"{idx.symbol}_1d.csv"
+        existing = _read_index_rows(path)
+        before = len(existing)
+        merged = {r[1]: r for r in existing if len(r) > 1}
+        last = max(merged) if merged else ""
+        begin = start
+        if last:
+            begin = max(start, (datetime.strptime(last, "%Y-%m-%d")
+                                + timedelta(days=1)).strftime("%Y-%m-%d"))
+        raw_rows: list[list[str]] = []
+        if begin <= end:
+            try:
+                raw_rows = _with_retry(_query_index_history, bs, idx.bs_code,
+                                       begin, end, allow_empty=bool(existing))
+            except Exception as exc:  # noqa: BLE001
+                if not existing:
+                    res.error = f"未获取到指数行情：{exc}"
+                    return res
+                raw_rows = []
+        for r in index_rows(idx, raw_rows):
+            merged[r[1]] = r
+        if not merged:
+            res.error = "未获取到指数行情"
+            return res
+        body = [merged[k] for k in sorted(merged)]
+        width = len(INDEX_CSV_HEADER)
+        for r in body:
+            while len(r) < width:
+                r.append("")
+        folder.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(INDEX_CSV_HEADER)
+            w.writerows(body)
+        res.path = str(path)
+        res.added = len(body) - before
+        res.rows = len(body)
+        res.start = body[0][1] if body else ""
+        res.end = body[-1][1] if body else ""
+        return res
+    except Exception as exc:  # noqa: BLE001
+        res.error = str(exc)
+        return res
+
+
+def mark_index_board(db, symbol: str, name: str) -> None:
+    """把导入的指数标记为 board='INDEX'（不参与新建/随机训练的可交易标的）"""
+    with db.tx() as conn:
+        conn.execute(
+            "UPDATE instruments SET board='INDEX', name=?, market='index' "
+            "WHERE symbol=?", (name or symbol, symbol))

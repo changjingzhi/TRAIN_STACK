@@ -17,8 +17,9 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from .. import config
 from ..db import Database
-from ..downloader import (BaostockSession, DownloadResult, download_symbol,
-                          parse_symbols)
+from ..downloader import (INDEX_DEFS, BaostockSession, DownloadResult,
+                          download_index_symbol, download_symbol,
+                          mark_index_board, parse_symbols)
 from ..importer import import_csv
 from ..service import TradingService
 from .records_dialog import DIALOG_QSS, DialogHeader
@@ -83,6 +84,48 @@ class DownloadWorker(QtCore.QThread):
         })
 
 
+class IndexWorker(QtCore.QThread):
+    """后台增量更新 4 个大盘指数（只写 CSV，不碰数据库）"""
+
+    index_started = QtCore.Signal(int, int, str, str)   # 序号, 总数, 代码, 名称
+    index_done = QtCore.Signal(object)                  # DownloadResult(kind=index)
+    batch_done = QtCore.Signal(object)
+
+    def __init__(self, start: str, end: str, outdir: str | Path, parent=None):
+        super().__init__(parent)
+        self.start_date = start
+        self.end_date = end
+        self.outdir = Path(outdir)
+        self._cancel = False
+
+    def cancel(self) -> None:
+        self._cancel = True
+
+    def run(self) -> None:  # noqa: D401
+        results: list[DownloadResult] = []
+        fatal = ""
+        processed = 0
+        total = len(INDEX_DEFS)
+        try:
+            with BaostockSession() as bs:
+                for i, idx in enumerate(INDEX_DEFS, start=1):
+                    if self._cancel:
+                        break
+                    self.index_started.emit(i, total, idx.symbol, idx.name)
+                    res = download_index_symbol(bs, idx, self.start_date,
+                                               self.end_date, self.outdir)
+                    results.append(res)
+                    processed = i
+                    self.index_done.emit(res)
+        except Exception as exc:  # noqa: BLE001
+            fatal = str(exc)
+        self.batch_done.emit({
+            "results": results, "fatal": fatal,
+            "cancelled": self._cancel and processed < total,
+            "total": total, "processed": processed,
+        })
+
+
 # ------------------------------------------------------------------ 弹窗
 class DownloadDialog(QtWidgets.QDialog):
     """下载行情（非模态）：关闭窗口不会中断后台下载"""
@@ -98,6 +141,7 @@ class DownloadDialog(QtWidgets.QDialog):
         self.svc = svc
         self.outdir = Path(outdir) if outdir else config.CSV_DIR
         self._worker: DownloadWorker | None = None
+        self._index_worker: IndexWorker | None = None
         self._ok = 0
         self._fail = 0
         self._imported: list[str] = []
@@ -110,7 +154,7 @@ class DownloadDialog(QtWidgets.QDialog):
 
         self.setWindowTitle("下载行情")
         self.setObjectName("downloadDialog")
-        self.resize(620, 470)
+        self.resize(620, 496)
         self.setModal(False)
         self.setWindowFlags(QtCore.Qt.WindowType.Window
                             | QtCore.Qt.WindowType.FramelessWindowHint)
@@ -215,13 +259,23 @@ class DownloadDialog(QtWidgets.QDialog):
         self.btn_cancel.setFixedHeight(28)
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self.cancel_download)
+        self.btn_index = QtWidgets.QPushButton("更新大盘指数")
+        self.btn_index.setFixedHeight(28)
+        self.btn_index.setToolTip(
+            "增量更新 4 个大盘指数到最新交易日（沪深300 / 上证指数 / 深证成指 / 创业板指）；"
+            "解决训练日期超过指数日期时大盘状态不更新的问题")
+        self.btn_index.clicked.connect(self.update_indexes)
         btns.addWidget(self.btn_start)
         btns.addWidget(self.btn_cancel)
+        btns.addWidget(self.btn_index)
         btns.addStretch(1)
         self.lbl_pool = QtWidgets.QLabel("")
         self.lbl_pool.setObjectName("dim")
         btns.addWidget(self.lbl_pool)
         body.addLayout(btns)
+        self.lbl_index = QtWidgets.QLabel("")
+        self.lbl_index.setObjectName("dim")
+        body.addWidget(self.lbl_index)
 
         # -------- 日志 --------
         lbl_log = QtWidgets.QLabel("下载日志")
@@ -241,6 +295,7 @@ class DownloadDialog(QtWidgets.QDialog):
         body.addWidget(foot)
 
         self._refresh_pool_label()
+        self._refresh_index_label()
 
     # ------------------------------------------------------------ 默认值
     @staticmethod
@@ -266,9 +321,21 @@ class DownloadDialog(QtWidgets.QDialog):
             n = 0
         self.lbl_pool.setText(f"股票池：{n} 只")
 
+    def _refresh_index_label(self) -> None:
+        try:
+            _, d1 = self.svc.index_range()
+        except Exception:  # noqa: BLE001
+            d1 = ""
+        if d1:
+            self.lbl_index.setText(
+                f"大盘指数已入库到 {d1}（点「更新大盘指数」可增量更新到最新交易日）")
+        else:
+            self.lbl_index.setText("尚未导入大盘指数（点「更新大盘指数」下载 4 个指数）")
+
     def sync_pool_range(self) -> None:
         """打开弹窗时同步：股票池数量 + 默认区间（日期没被改过且池区间变了才更新）"""
         self._refresh_pool_label()
+        self._refresh_index_label()
         if self.is_running():
             return
         cur = (self.ed_start.date().toString("yyyy-MM-dd"),
@@ -294,15 +361,23 @@ class DownloadDialog(QtWidgets.QDialog):
         self.ed_start.setEnabled(not running)
         self.ed_end.setEnabled(not running)
         self.btn_start.setEnabled(not running)
+        self.btn_index.setEnabled(not running)
         self.btn_cancel.setEnabled(running)
 
     def _tick_elapsed(self) -> None:
-        if self._worker is not None and self._worker.isRunning() and self._cur_text:
+        if self.is_running() and self._cur_text:
             elapsed = int(time.monotonic() - self._t0)
             self.lbl_status.setText(f"{self._cur_text}（已用 {elapsed}s）")
 
+    def _busy_worker(self):
+        if self._worker is not None and self._worker.isRunning():
+            return self._worker
+        if self._index_worker is not None and self._index_worker.isRunning():
+            return self._index_worker
+        return None
+
     def is_running(self) -> bool:
-        return self._worker is not None and self._worker.isRunning()
+        return self._busy_worker() is not None
 
     # ------------------------------------------------------------ 开始 / 取消
     def start_download(self) -> None:
@@ -345,24 +420,56 @@ class DownloadDialog(QtWidgets.QDialog):
         worker.start()
         self.status_message.emit(f"下载行情：准备下载 {len(symbols)} 只…")
 
+    def update_indexes(self) -> None:
+        """增量更新 4 个大盘指数到最新（后台线程，不阻塞训练）"""
+        if self.is_running():
+            return
+        pool_d0, _ = self._pool_range()
+        start = pool_d0 or "2020-01-01"
+        end = date.today().isoformat()
+        self._ok = 0
+        self._fail = 0
+        self._imported = []
+        self._total = len(INDEX_DEFS)
+        self._t0 = time.monotonic()
+        self._cur_text = ""
+        self.log.clear()
+        self._log(f"开始更新大盘指数（增量）：目标日期 {end}（已有指数从最后日期之后继续）")
+        self._log("后台运行中：可关闭本窗口继续训练。")
+        self.prg.setRange(0, len(INDEX_DEFS))
+        self.prg.setValue(0)
+        self.lbl_status.setStyleSheet("font-weight:600; color:#eaecef;")
+        self.lbl_status.setText("正在登录 baostock…")
+        self._set_running(True)
+        worker = IndexWorker(start, end, self.outdir)
+        worker.index_started.connect(self._on_index_started)
+        worker.index_done.connect(self._on_index_done)
+        worker.batch_done.connect(self._on_index_batch_done)
+        worker.finished.connect(self._on_index_worker_finished)
+        self._index_worker = worker
+        self._elapsed_timer.start()
+        worker.start()
+        self.status_message.emit("大盘指数：准备更新 4 个指数…")
+
     def cancel_download(self) -> None:
-        w = self._worker
-        if w is not None and w.isRunning():
+        w = self._busy_worker()
+        if w is not None:
             w.cancel()
             self.btn_cancel.setEnabled(False)
-            self._log("正在取消：当前这只下载完后停止…")
+            self._log("正在取消：当前这一项下载完后停止…")
             self.lbl_status.setText("正在取消…")
 
     def shutdown(self) -> None:
         """主窗口关闭时调用：停止后台线程，避免 QThread 析构崩溃"""
-        w = self._worker
-        if w is not None and w.isRunning():
-            w.cancel()
-            if not w.wait(3000):
-                w.terminate()
-                w.wait(500)
+        for w in (self._worker, self._index_worker):
+            if w is not None and w.isRunning():
+                w.cancel()
+                if not w.wait(3000):
+                    w.terminate()
+                    w.wait(500)
         self._elapsed_timer.stop()
         self._worker = None
+        self._index_worker = None
 
     # ------------------------------------------------------------ 线程信号
     def _on_stock_started(self, index: int, total: int, symbol: str) -> None:
@@ -444,6 +551,7 @@ class DownloadDialog(QtWidgets.QDialog):
         self._refresh_pool_label()
         self.status_message.emit(head)
         self.batch_finished.emit({
+            "kind": "stock",
             "total": total,
             "processed": processed,
             "imported": self._ok,
@@ -456,6 +564,86 @@ class DownloadDialog(QtWidgets.QDialog):
 
     def _on_worker_finished(self) -> None:
         self._worker = None
+        self._set_running(False)
+
+    # ------------------------------------------------------------ 指数更新
+    def _on_index_started(self, index: int, total: int, symbol: str, name: str) -> None:
+        self._cur_text = f"正在更新指数 {index}/{total}：{name}（{symbol}）"
+        self.lbl_status.setText(self._cur_text)
+        self._log(f"→ [{index}/{total}] 正在更新 {name}（{symbol}） …")
+        self.status_message.emit(
+            f"大盘指数更新 {index}/{total}：{name}（后台进行，可继续训练）")
+
+    def _on_index_done(self, res: DownloadResult) -> None:
+        """指数下载完成：主线程导入并标记 board=INDEX"""
+        if not res.ok:
+            self._fail += 1
+            self._log(f"✗ {res.name or res.symbol}：{res.error}")
+            self.prg.setValue(self._ok + self._fail)
+            return
+        imp_err = ""
+        try:
+            imp = import_csv(self.db, res.path, default_adjust="none")
+        except Exception as exc:  # noqa: BLE001
+            imp = None
+            imp_err = str(exc)
+        if imp is not None and imp.ok:
+            mark_index_board(self.db, res.symbol, res.name)
+            self._ok += 1
+            self._imported.append(res.symbol)
+            added = f"新增 {res.added:,} 根" if res.added else "已是最新"
+            self._log(f"✓ {res.name}（{res.symbol}）：{added}，已到 {res.end}")
+            self.data_imported.emit(res.symbol)
+        else:
+            if imp is not None:
+                imp_err = "；".join(imp.errors[:2]) or "未知错误"
+            self._fail += 1
+            self._log(f"✗ {res.name or res.symbol}：导入失败：{imp_err}")
+        self.prg.setValue(self._ok + self._fail)
+        self._refresh_index_label()
+
+    def _on_index_batch_done(self, info: dict) -> None:
+        self._elapsed_timer.stop()
+        fatal = str(info.get("fatal") or "")
+        cancelled = bool(info.get("cancelled"))
+        if fatal:
+            self._log(f"✗ 指数更新中止：{fatal}")
+        if cancelled:
+            self._log("⏹ 已取消指数更新")
+        if cancelled:
+            head = f"指数更新已取消：成功 {self._ok} 个"
+        elif fatal and not self._ok and not self._fail:
+            head = f"指数更新失败：{fatal}"
+        else:
+            parts = []
+            if self._ok:
+                parts.append(f"成功 {self._ok} 个")
+            if self._fail:
+                parts.append(f"失败 {self._fail} 个")
+            head = "大盘指数更新完成：" + "，".join(parts or ["没有指数更新成功"])
+            if fatal:
+                head += f"（{fatal}）"
+        good = bool(self._ok) and not self._fail and not fatal
+        color = "#0ecb81" if good else ("#f0b90b" if self._ok else "#f6465d")
+        self.lbl_status.setStyleSheet(f"font-weight:600; color:{color};")
+        self.lbl_status.setText(head)
+        self._log(head)
+        self._refresh_index_label()
+        self.status_message.emit(head)
+        self.batch_finished.emit({
+            "kind": "index",
+            "total": int(info.get("total") or len(INDEX_DEFS)),
+            "processed": int(info.get("processed") or 0),
+            "imported": self._ok,
+            "failed": self._fail,
+            "cancelled": cancelled,
+            "fatal": fatal,
+            "symbols": list(self._imported),
+            "summary": head,
+        })
+
+    def _on_index_worker_finished(self) -> None:
+        self._index_worker = None
         self._set_running(False)
 
     # ------------------------------------------------------------ 事件

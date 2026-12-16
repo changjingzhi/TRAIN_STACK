@@ -79,6 +79,16 @@ class TradingService:
                WHERE board='INDEX' ORDER BY symbol""")
         return [dict(r) for r in rows]
 
+    def index_range(self) -> tuple[str, str]:
+        """已导入大盘指数的日期范围；没有指数返回 ('', '')"""
+        row = self.db.query_one(
+            """SELECT MIN(b.date) AS d0, MAX(b.date) AS d1 FROM bars b
+               JOIN instruments i ON i.symbol = b.symbol
+               WHERE i.board = 'INDEX'""")
+        if not row:
+            return "", ""
+        return (row["d0"] or ""), (row["d1"] or "")
+
     def symbol_name(self, symbol: str) -> str:
         """标的名称：查 instruments；没有或等于代码时返回空串"""
         row = self.db.query_one("SELECT name FROM instruments WHERE symbol=?", (symbol,))
@@ -392,11 +402,14 @@ class TradingService:
             if len(bars) < 20:
                 continue
             cur = bars[-1]
+            stale = cur.date != trade_date
             pre = cur.preclose or (bars[-2].close if len(bars) >= 2 else cur.close)
             pct = (cur.close / pre - 1) * 100 if pre else 0.0
             ctx = market_context.analyze(bars)
             name = infos.get(sym) or sym
             parts = [f"{name} {pct:+.2f}% ({cur.date})"]
+            if stale:
+                parts.append(f"⚠ 大盘数据未更新到 {trade_date}（请到「下载行情」更新大盘指数）")
             if ctx is not None:
                 parts.append(ctx.trend_stage)
                 parts.append(ctx.ma_align)
@@ -404,6 +417,7 @@ class TradingService:
                 parts.append(ctx.vp_label)
             return {
                 "symbol": sym, "name": name, "date": cur.date,
+                "as_of": cur.date, "stale": stale,
                 "close": cur.close, "pct_chg": round(pct, 2),
                 "trend_stage": ctx.trend_stage if ctx else "",
                 "ma_align": ctx.ma_align if ctx else "",
@@ -803,3 +817,36 @@ class TradingService:
             return None
         bars = self.load_bars(row["symbol"], row["adjust"])
         return journal.average_holding_days(bars, self._all_fills(row["id"]))
+
+    def session_summary(self, sid: int | None = None) -> dict | None:
+        """一局训练的结算汇总：业绩指标 + 买入持有对比 + 平均持仓天数"""
+        row = self._session_row(sid)
+        if row is None:
+            return None
+        bars = self.load_bars(row["symbol"], row["adjust"])
+        if not bars:
+            return None
+        st = self.stats(row["id"])
+        idx0 = max(0, min(int(row["start_index"] or 0), len(bars) - 1))
+        idx = max(0, min(int(row["cursor_index"] or 0), len(bars) - 1))
+        end_idx = max((i for i, b in enumerate(bars) if b.date <= row["end_date"]),
+                      default=len(bars) - 1)
+        c0 = bars[idx0].close
+        buy_hold = ((bars[idx].close / c0 - 1) * 100) if c0 else 0.0
+        return {
+            "id": int(row["id"]),
+            "name": row["name"] or "",
+            "symbol": row["symbol"],
+            "stock_name": self.symbol_name(row["symbol"]),
+            "start_date": row["start_date"],
+            "end_date": row["end_date"],
+            "cursor_date": row["cursor_date"],
+            "at_end": idx >= end_idx,
+            "progress": (idx - idx0 + 1, end_idx - idx0 + 1),
+            "initial_cash": float(row["initial_cash"]),
+            "fill_model": row["fill_model"] or DEFAULT_FILL_MODEL,
+            "created_at": row["created_at"] or "",
+            "buy_hold_pct": buy_hold,
+            "avg_holding_days": self.avg_holding_days(row["id"]),
+            **st,
+        }

@@ -1,4 +1,4 @@
-"""设置对话框：推进等待时长 / 成交模型"""
+"""设置对话框：推进等待时长 / 默认成交模型 / 默认初始资金"""
 from __future__ import annotations
 
 from PySide6 import QtCore, QtWidgets
@@ -64,7 +64,6 @@ class SettingsDialog(QtWidgets.QDialog):
         self.cb_fill = QtWidgets.QComboBox()
         self.cb_fill.addItem("当日收盘价成交", "close")
         self.cb_fill.addItem("次日开盘价成交", "next_open")
-        self.cb_fill.addItem("限价挂单成交", "limit")
         cur = s.get("fill_model", config.DEFAULT_FILL_MODEL)
         idx = {self.cb_fill.itemData(i): i for i in range(self.cb_fill.count())}.get(cur, 0)
         self.cb_fill.setCurrentIndex(idx)

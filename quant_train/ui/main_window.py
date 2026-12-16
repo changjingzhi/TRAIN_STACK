@@ -20,6 +20,7 @@ from .download_dialog import DownloadDialog
 from .knowledge_dialog import KnowledgeDialog
 from .panels import ReviewPanel, TablePanel
 from .records_dialog import RecordsDialog
+from .session_summary_dialog import SessionSummaryDialog
 from .settings_dialog import SettingsDialog, ask_wait_seconds
 from .theme import DARK_QSS, dark_titlebar
 from .tradebar import TradeBar
@@ -202,7 +203,9 @@ class NewSessionDialog(QtWidgets.QDialog):
         self.cb_fill = QtWidgets.QComboBox()
         self.cb_fill.addItem("当日收盘价成交（当前）", "close")
         self.cb_fill.addItem("次日开盘价成交", "next_open")
-        self.cb_fill.addItem("限价挂单成交", "limit")
+        cur_fill = svc.db.settings().get("fill_model", config.DEFAULT_FILL_MODEL)
+        idx_fill = self.cb_fill.findData(cur_fill)
+        self.cb_fill.setCurrentIndex(idx_fill if idx_fill >= 0 else 0)
         lay.addRow("成交模型", self.cb_fill)
 
         btns = QtWidgets.QDialogButtonBox(
@@ -382,6 +385,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._knowledge: KnowledgeDialog | None = None
         self._data_manager: DataManagerDialog | None = None
         self._download: DownloadDialog | None = None
+        self._summary: SessionSummaryDialog | None = None
 
         self.setWindowTitle(f"{APP_TITLE}  v{__import__('quant_train').__version__}")
         self.resize(1240, 700)
@@ -452,6 +456,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_docks(self) -> None:
         self.review_panel = ReviewPanel()
         self.review_panel.btn_save.clicked.connect(self.on_save_review)
+        self.review_panel.btn_summary.clicked.connect(lambda: self.open_session_summary())
         self.review_panel.btn_export.clicked.connect(self.on_export_txt)
 
         self.positions_table = TablePanel(
@@ -501,10 +506,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
         bar.addSeparator()
         bar.addAction(act("导出", self.on_export_txt))
-        bar.addAction(act("保存布局", self.on_save_layout))
-        bar.addAction(act("载入布局", self.on_load_layout))
-        bar.addAction(act("恢复默认布局", self.on_reset_layout))
-        bar.addAction(act("设置", self.on_settings))
 
         m_file = self.menuBar().addMenu("文件")
         m_file.addAction(act("新建训练…", self.on_new_session))
@@ -529,6 +530,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m_view.addAction(act("评估记录…", lambda: self.open_records("reviews")))
         m_view.addAction(act("决策日志…", lambda: self.open_records("decisions")))
         m_view.addAction(act("量价知识…", self.open_knowledge))
+        m_view.addAction(act("本局结算…", lambda: self.open_session_summary()))
         m_view.addSeparator()
         m_view.addAction(act("保存当前布局…", self.on_save_layout))
         m_view.addAction(act("载入已存布局…", self.on_load_layout))
@@ -619,7 +621,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.review_panel.set_context(self.svc.market_context())
         mkt = self.svc.market_index(st.cursor_date)
         self.review_panel.set_market(mkt["text"] if mkt else "",
-                                     mkt["pct_chg"] if mkt else None)
+                                     mkt["pct_chg"] if mkt else None,
+                                     stale=bool(mkt and mkt.get("stale")))
         chg = ((st.bar.close / st.bar.preclose - 1) * 100) if st.bar.preclose else 0.0
         title_name = f" {st.name}" if st.name else ""
         self.setWindowTitle(
@@ -1050,15 +1053,32 @@ class MainWindow(QtWidgets.QMainWindow):
         self.svc.invalidate_cache()
         if self._data_manager is not None:
             self._data_manager.refresh()
-        if self.svc.current_session_id() is None and info.get("imported"):
+        is_index = info.get("kind") == "index"
+        if not is_index and self.svc.current_session_id() is None and info.get("imported"):
             self._ensure_session()
             self.refresh_all(rebuild_chart=True)
+        elif is_index and self.svc.current_session_id() is not None and info.get("imported"):
+            self.refresh_all(rebuild_chart=False)   # 刷新当天大盘显示
         text = info.get("summary") or "下载结束"
-        if info.get("imported"):
+        if not is_index and info.get("imported"):
             text += f"　股票池现有 {len(self.svc.symbols())} 只"
         self.status_label.setText(text)
         ok = bool(info.get("imported")) and not info.get("failed") and not info.get("fatal")
         self.trade_bar.set_hint(text, ok)
+
+    def open_session_summary(self, session_id: int | None = None) -> None:
+        """本局结算：收益率 / 胜率 / 最大回撤 / 买入持有对比（非模态）"""
+        sid = session_id if session_id is not None else self.svc.current_session_id()
+        if sid is None:
+            QtWidgets.QMessageBox.information(self, "没有训练", "请先新建一局训练。")
+            return
+        if self._summary is None:
+            self._summary = SessionSummaryDialog(self.svc, self)
+            self._summary.export_requested.connect(self.export_session_txt)
+        self._summary.set_session(int(sid))
+        self._summary.show()
+        self._summary.raise_()
+        self._summary.activateWindow()
 
     def open_knowledge(self) -> None:
         """「量价知识」按钮：打开量价关系速查弹窗（复习用，可一边看 K 线一边翻）"""
@@ -1070,21 +1090,28 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------ 导出
     def on_export_txt(self) -> None:
-        """唯一的导出入口：一局训练的操作记录 TXT（决策 + 成交 + 复盘）
-
-        直接写入 data/export/{日期}/{时间}/{代码_名称}/，不弹对话框；导出后打开所在目录。
-        """
+        """唯一的导出入口：当前训练局的操作记录 TXT（决策 + 成交 + 评估）"""
         st = self.svc.state()
         if st is None:
             QtWidgets.QMessageBox.information(self, "没有训练", "请先新建一局训练。")
             return
-        target = session_export_dir(self.db, st.session_id)
-        name_part = f"_{st.name}" if st.name else ""
-        path = target / (f"{st.symbol}{name_part}_{st.cursor_date}"
-                         f"_s{st.session_id}_操作记录.txt")
+        self.export_session_txt(st.session_id)
+
+    def export_session_txt(self, session_id: int) -> None:
+        """导出指定训练局的操作记录 TXT（直接写入目录，不弹对话框）"""
+        row = self.db.query_one("SELECT * FROM sessions WHERE id=?", (session_id,))
+        if row is None:
+            QtWidgets.QMessageBox.warning(self, "导出失败", f"训练局 #{session_id} 不存在")
+            return
+        name = self.svc.symbol_name(row["symbol"])
+        name_part = f"_{name}" if name else ""
+        target = session_export_dir(self.db, session_id)
+        path = target / (f"{row['symbol']}{name_part}_{row['cursor_date']}"
+                         f"_s{session_id}_操作记录.txt")
         try:
-            p = export_operations_txt(self.db, st.session_id, self.svc.stats(), path)
-        except Exception as exc:
+            p = export_operations_txt(self.db, session_id,
+                                      self.svc.stats(session_id), path)
+        except Exception as exc:  # noqa: BLE001
             QtWidgets.QMessageBox.warning(self, "导出失败", str(exc))
             return
         msg = f"已导出操作记录：{p}"
@@ -1195,6 +1222,10 @@ class MainWindow(QtWidgets.QMainWindow):
         ok, msg = self.svc.advance()
         self.refresh_all(rebuild_chart=True)
         self.status_label.setText(msg if ok else msg)
+        # 推到区间最后一天：自动弹出本局结算（非模态，可关掉继续看）
+        st = self.svc.state()
+        if ok and st is not None and st.at_end:
+            self.open_session_summary(st.session_id)
 
     def _tick_gate(self) -> None:
         g = self.gate
