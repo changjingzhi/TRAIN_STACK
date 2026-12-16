@@ -191,6 +191,11 @@ def test_session_flow():
     check("冻结 1000 股", st.frozen_qty == 1000, f"{st.frozen_qty}")
     expect_cash = 100000 - round(res.gross + res.fees.total, 2)
     check("现金扣减正确", abs(st.cash - expect_cash) < 0.01, f"{st.cash} vs {expect_cash}")
+    check("尚无平仓时平均持仓天数为空", svc.avg_holding_days() is None,
+          str(svc.avg_holding_days()))
+    risk1 = svc.holding_risk() or {}
+    check("买入当天持仓天数为 1", risk1.get("holding_days") == 1,
+          str(risk1.get("holding_days")))
 
     res_sell, _ = svc.place_order("sell", 1000)
     check("当日卖出被拒（T+1）", not res_sell.ok, res_sell.reason)
@@ -199,9 +204,18 @@ def test_session_flow():
     check("推进到下一交易日", ok, msg)
     st = svc.state()
     check("次日解冻可卖", st.available_qty == 1000, f"{st.available_qty}")
+    risk2 = svc.holding_risk() or {}
+    check("次日持仓天数为 2", risk2.get("holding_days") == 2,
+          str(risk2.get("holding_days")))
 
     res_sell2, _ = svc.place_order("sell", 1000)
     check("次日卖出成功", res_sell2.ok, res_sell2.reason)
+    closed = svc.closed_trade_info()
+    first_closed = next(iter(closed.values()), {})
+    check("平仓记录含持仓天数 2", first_closed.get("holding_days") == 2,
+          str(first_closed.get("holding_days")))
+    check("已平仓平均持仓天数为 2.0", svc.avg_holding_days() == 2.0,
+          str(svc.avg_holding_days()))
 
     computed, actual, same = account.reconcile(db, sid)
     check("账本对账一致", same, f"{computed} vs {actual}")
@@ -422,6 +436,40 @@ def test_signals():
 
 
 
+def test_holding_days():
+    section("持仓天数：当前持仓 / 已平仓平均")
+    db = make_db()
+    tmp = Path(db.path).parent
+    write_csv(tmp / "600110.SH_1d.csv", _synth_rows(60))
+    import_csv(db, tmp / "600110.SH_1d.csv")
+    svc = TradingService(db)
+    svc.create_session("600110.SH", warmup=20)
+    check("开局无持仓时平均持仓天数为空", svc.avg_holding_days() is None,
+          str(svc.avg_holding_days()))
+    check("空仓时没有当前持仓信息", svc.holding_risk() is None)
+
+    svc.place_order("buy", 100)
+    risk = svc.holding_risk() or {}
+    check("当前持仓天数 1 天", risk.get("holding_days") == 1,
+          str(risk.get("holding_days")))
+    svc.advance()
+    svc.place_order("sell", 100)
+    info = svc.closed_trade_info()
+    first = next(iter(info.values()), {})
+    check("第一笔平仓记录持仓 2 天", first.get("holding_days") == 2,
+          str(first.get("holding_days")))
+    check("平仓后无当前持仓", svc.holding_risk() is None)
+
+    # 第二笔：买入后持有 3 个交易日再卖
+    svc.place_order("buy", 100)
+    svc.advance()
+    svc.advance()
+    svc.place_order("sell", 100)
+    check("两笔平均持仓天数为 2.5 天", svc.avg_holding_days() == 2.5,
+          str(svc.avg_holding_days()))
+    db.close()
+
+
 def test_import_valuation():
     section("导入：股票名称与估值字段")
     db = make_db()
@@ -477,8 +525,8 @@ def test_import_real_file():
 
 def main():
     tests = [test_rules, test_matcher, test_import, test_session_flow, test_gate,
-             test_random_session, test_export, test_signals, test_import_valuation,
-             test_import_real_file]
+             test_random_session, test_export, test_signals, test_holding_days,
+             test_import_valuation, test_import_real_file]
     for t in tests:
         try:
             t()

@@ -778,7 +778,7 @@ class TradingService:
             "SELECT * FROM fills WHERE session_id=? ORDER BY trade_date, id", (sid,))]
 
     def closed_trade_info(self, sid: int | None = None) -> dict[int, dict]:
-        """{卖出成交 id: 盈亏 / 持仓期间最大浮亏}"""
+        """{卖出成交 id: 盈亏 / 持仓期间最大浮亏 / 持仓天数}"""
         row = self._session_row(sid)
         if row is None:
             return {}
@@ -786,7 +786,7 @@ class TradingService:
         return journal.closed_trade_info(bars, self._all_fills(row["id"]))
 
     def holding_risk(self, sid: int | None = None) -> dict | None:
-        """当前持仓：开仓以来按最低价计算的最大浮亏"""
+        """当前持仓：最大浮亏 + 持仓天数（开仓以来按最低价 / 已揭示 K 线）"""
         row = self._session_row(sid)
         if row is None:
             return None
@@ -795,3 +795,11 @@ class TradingService:
             return None
         upto = int(row["cursor_index"]) + 1
         return journal.holding_info(bars[:upto], self._all_fills(row["id"]))
+
+    def avg_holding_days(self, sid: int | None = None) -> float | None:
+        """已平仓交易的平均持仓天数；尚无平仓交易返回 None"""
+        row = self._session_row(sid)
+        if row is None:
+            return None
+        bars = self.load_bars(row["symbol"], row["adjust"])
+        return journal.average_holding_days(bars, self._all_fills(row["id"]))

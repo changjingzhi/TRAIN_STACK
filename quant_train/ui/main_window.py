@@ -694,8 +694,12 @@ class MainWindow(QtWidgets.QMainWindow):
         sym_text = f"{st.symbol} {st.name}".strip() if st.name else st.symbol
         risk = self.svc.holding_risk()
         mfl = "—"
+        hold_days = "—"
         if st.qty > 0 and risk:
             mfl = f"{risk['max_float_loss']:+,.2f} ({risk['max_float_loss_pct']:+.2f}%)"
+            hold_days = f"{int(risk.get('holding_days') or 0)} 天"
+        avg_days = self.svc.avg_holding_days()
+        avg_days_text = "—" if avg_days is None else f"{avg_days:.1f} 天"
         rows = [
             ["标的", sym_text],
             ["持仓数量", f"{st.qty:,}"],
@@ -706,6 +710,8 @@ class MainWindow(QtWidgets.QMainWindow):
             ["市值", f"{st.market_value:,.2f}"],
             ["浮动盈亏", f"{st.float_pnl:+,.2f}"],
             ["最大浮亏", mfl],
+            ["持仓天数", hold_days],
+            ["平均持仓天数", avg_days_text],
             ["可用资金", f"{st.cash:,.2f}"],
             ["已实现盈亏", f"{st.realized_pnl:+,.2f}"],
         ]
