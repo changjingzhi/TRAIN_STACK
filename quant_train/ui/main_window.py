@@ -16,6 +16,7 @@ from ..importer import import_csv
 from ..service import TradingService
 from .chart import ChartPanel
 from .data_manager_dialog import DataManagerDialog
+from .download_dialog import DownloadDialog
 from .knowledge_dialog import KnowledgeDialog
 from .panels import ReviewPanel, TablePanel
 from .records_dialog import RecordsDialog
@@ -380,6 +381,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._records: dict[str, RecordsDialog] = {}
         self._knowledge: KnowledgeDialog | None = None
         self._data_manager: DataManagerDialog | None = None
+        self._download: DownloadDialog | None = None
 
         self.setWindowTitle(f"{APP_TITLE}  v{__import__('quant_train').__version__}")
         self.resize(1240, 700)
@@ -489,6 +491,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         bar.addAction(act("新建训练", self.on_new_session))
         bar.addAction(act("随机训练", self.on_random_session))
+        bar.addAction(act("下载行情", self.open_download_dialog,
+                          "输入 1~5 只股票代码后台下载日线，完成后自动导入股票池"))
         bar.addAction(act("导入 CSV", self.on_import))
         bar.addAction(act("管理数据", self.open_data_manager,
                           "查看 / 删除已导入的行情数据"))
@@ -505,6 +509,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m_file = self.menuBar().addMenu("文件")
         m_file.addAction(act("新建训练…", self.on_new_session))
         m_file.addAction(act("随机训练…", self.on_random_session))
+        m_file.addAction(act("下载行情…", self.open_download_dialog))
         m_file.addAction(act("导入 CSV…", self.on_import))
         m_file.addAction(act("管理导入数据…", self.open_data_manager))
         m_file.addSeparator()
@@ -593,7 +598,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.chart_panel.set_series([])
             self.chart_panel.set_pnl(0.0, 0.0)
             self.review_panel.set_context(None)
-            self.status_label.setText("尚未创建训练：点击「新建训练」或先「导入 CSV」")
+            self.status_label.setText(
+                "尚未创建训练：点击「新建训练」或先用「下载行情」/「导入 CSV」添加数据")
             return
 
         bars = self.svc.visible_bars()
@@ -812,7 +818,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _open_session_dialog(self, force_random: bool) -> None:
         if not self.svc.symbols():
             QtWidgets.QMessageBox.information(
-                self, "没有数据", "请先「导入 CSV」或运行 python/fetch_daily.py 下载行情。")
+                self, "没有数据",
+                "请先点工具栏「下载行情」下载 1~5 只股票（完成后自动导入），"
+                "或用「导入 CSV」导入已有 CSV。")
             return
         dlg = NewSessionDialog(self.svc, self, force_random=force_random)
         if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
@@ -1015,6 +1023,42 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_data_changed(self) -> None:
         self._ensure_session()
         self.refresh_all(rebuild_chart=True)
+
+    def open_download_dialog(self) -> None:
+        """下载行情：输入 1~5 只代码后台下载（baostock），完成后自动导入股票池"""
+        if self._download is None:
+            self._download = DownloadDialog(self.db, self.svc, self)
+            self._download.data_imported.connect(self._on_download_imported)
+            self._download.status_message.connect(self._on_download_status)
+            self._download.batch_finished.connect(self._on_download_finished)
+        self._download.sync_pool_range()
+        self._download.show()
+        self._download.raise_()
+        self._download.activateWindow()
+
+    def _on_download_imported(self, symbol: str) -> None:
+        """单只导入成功：仅失效缓存并刷新数据管理窗口，不打断当前训练"""
+        self.svc.invalidate_cache()
+        if self._data_manager is not None and self._data_manager.isVisible():
+            self._data_manager.refresh()
+
+    def _on_download_status(self, text: str) -> None:
+        self.status_label.setText(text)
+
+    def _on_download_finished(self, info: dict) -> None:
+        """下载批次结束：刷新数据列表；首次入库时自动开一局，不打断正在进行的训练"""
+        self.svc.invalidate_cache()
+        if self._data_manager is not None:
+            self._data_manager.refresh()
+        if self.svc.current_session_id() is None and info.get("imported"):
+            self._ensure_session()
+            self.refresh_all(rebuild_chart=True)
+        text = info.get("summary") or "下载结束"
+        if info.get("imported"):
+            text += f"　股票池现有 {len(self.svc.symbols())} 只"
+        self.status_label.setText(text)
+        ok = bool(info.get("imported")) and not info.get("failed") and not info.get("fatal")
+        self.trade_bar.set_hint(text, ok)
 
     def open_knowledge(self) -> None:
         """「量价知识」按钮：打开量价关系速查弹窗（复习用，可一边看 K 线一边翻）"""
@@ -1272,6 +1316,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------ 关闭
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:  # noqa: N802
+        if self._download is not None:
+            self._download.shutdown()
         s = self._settings()
         s.setValue("geometry", self.saveGeometry())
         s.setValue("state", self.saveState())

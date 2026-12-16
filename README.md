@@ -12,7 +12,7 @@
 
 | 模块 | 说明 |
 |---|---|
-| 行情数据 | baostock 下载日线（支持全市场批量 / 断点续传 / 增量 / 估值字段），CSV 导入带 13 项校验 |
+| 行情数据 | 界面「下载行情」：输入 1~5 只代码后台下载并自动导入股票池（不阻塞训练）；baostock 下载日线（脚本支持全市场批量 / 断点续传 / 增量 / 估值字段），CSV 导入带 13 项校验 |
 | 训练模式 | **随机训练**（随机标的 + 随机起点，起始 K 线 1/2/3 个月、训练长度 1~24 个月可调）、**指定训练**（搜索代码/名称从列表选标的，按月份自动算结束日期或自定义区间） |
 | K 线图 | 自绘蜡烛 + MA/BOLL + 成交量 + MACD/KDJ/RSI/VOL，横竖网格线，**最新一根固定居中** |
 | 交易 | 收盘价成交、佣金/印花税/过户费、100 股整手、涨跌停与一字板、停牌、T+1、现金账本 + 对账；持仓面板显示持仓天数 / 平均持仓天数 |
@@ -53,7 +53,8 @@ python tools\export_market_state.py
 python run.py
 ```
 
-也可以直接在界面里用「导入 CSV」导入已有的日线 CSV（一次可多选 1~10 个 `xxx_1d.csv`）。
+也可以直接在界面里用「下载行情」下载想训练的 1~5 只股票（后台运行、可继续训练，完成后自动导入股票池），
+或用「导入 CSV」导入已有的日线 CSV（一次可多选 1~10 个 `xxx_1d.csv`）。
 
 ## 目录结构
 
@@ -63,6 +64,7 @@ quant_train/
   config.py            费率、涨跌停、等待时长、初始资金等默认参数
   db.py                SQLite 建表与连接（含迁移）
   importer.py          CSV 解析 + 13 项校验 + 事务合并
+  downloader.py        baostock 日线下载（1~5 只）+ 标准 CSV 按日期合并输出
   exporter.py          决策/成交/评估/报告导出
   gate.py              推进等待状态机（持久化，防绕过）
   service.py           会话编排：下单 / 推进 / 决策 / 评估 / 统计
@@ -77,13 +79,14 @@ docs/                  使用说明、设计文档
 ## 测试
 
 ```powershell
-python tests\run_tests.py          # 领域层 97 项
+python tests\run_tests.py          # 领域层 120 项
 python tests\test_ui_advance.py    # 推进不弹窗 11 项
 python tools\check_records.py      # 记录弹窗 16 项
 python tools\check_cash.py         # 初始资金 9 项
 python tools\check_tradebar.py     # 交易条/门禁/图表 14 项
 python tools\check_consistency.py  # 成交/评估一致性 23 项
 python tools\check_v2_features.py  # 导出目录/评估门禁/研判/大盘/删数据 13 项
+python tools\check_download.py     # 下载行情弹窗 23 项
 ```
 
 ## 交易规则（当前实现）

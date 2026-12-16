@@ -470,6 +470,78 @@ def test_holding_days():
     db.close()
 
 
+def test_downloader():
+    section("下载器：代码解析 / CSV 合并 / 直接导入")
+    from quant_train import downloader
+
+    syms = downloader.parse_symbols("600036, 000001.SZ\nsh.600519，600036; 430047")
+    check("代码解析：去重并保持顺序",
+          syms == ["600036.SH", "000001.SZ", "600519.SH", "430047.BJ"], str(syms))
+    check("代码标准化：后缀 / 前缀 / 无后缀",
+          downloader.norm_symbol("600036") == ("600036.SH", "sh.600036")
+          and downloader.norm_symbol("sh.600519") == ("600519.SH", "sh.600519")
+          and downloader.norm_symbol("000001.SZ") == ("000001.SZ", "sz.000001")
+          and downloader.norm_symbol("830799") == ("830799.BJ", "bj.830799"),
+          str(downloader.norm_symbol("830799")))
+
+    def raises(fn, *args) -> bool:
+        try:
+            fn(*args)
+            return False
+        except ValueError:
+            return True
+
+    check("一次超过 5 只被拒绝",
+          raises(downloader.parse_symbols, "600036 000001 600519 600110 000002 000004"))
+    check("非法代码被拒绝", raises(downloader.parse_symbols, "600036 abc"))
+    check("空输入被拒绝", raises(downloader.parse_symbols, "   "))
+
+    raw = [
+        ["2024-01-02", "sh.600036", "10.00", "10.50", "9.90", "10.20",
+         "1000000", "10200000", "10.00", "2.00", "1.0", "1", "0", "0"],
+        ["2024-01-03", "sh.600036", "10.20", "10.60", "10.10", "10.40",
+         "900000", "9300000", "10.20", "1.96", "0.9", "1", "0", "0"],
+        ["2024-01-04", "sh.600036", "", "", "", "", "", "",
+         "", "", "", "0", "", "0"],
+    ]
+    rows = downloader.history_rows("600036.SH", "招商银行", raw)
+    check("下载行转为 18 列标准格式",
+          len(rows) == 2 and len(rows[0]) == 18 and rows[0][0] == "600036.SH"
+          and rows[0][1] == "2024-01-02" and rows[0][13] == "qfq"
+          and rows[0][14] == "baostock" and rows[0][15] == "招商银行",
+          str(rows[:1]))
+    check("缺 OHLC 的行（停牌/异常）被跳过", len(rows) == 2)
+
+    tmp = Path(tempfile.mkdtemp(prefix="qt_dl_"))
+    csv_path = tmp / "600036.SH_1d.csv"
+    downloader.write_daily_csv(csv_path, [rows[0]])
+    later = [["600036.SH", "2024-01-05", "10.4", "10.8", "10.3", "10.6",
+              "800000", "8000000", "10.4", "1.9", "0.8", "1", "0", "qfq",
+              "baostock", "招商银行", "", ""]]
+    body = downloader.write_daily_csv(csv_path, later + [rows[1]])
+    check("CSV 按日期合并（保留旧行、排序、无重复）",
+          [r[1] for r in body] == ["2024-01-02", "2024-01-03", "2024-01-05"],
+          str([r[1] for r in body]))
+    text = csv_path.read_text(encoding="utf-8-sig")
+    header = text.splitlines()[0]
+    check("CSV 带 BOM 与标准表头",
+          "symbol,date,open,high,low,close" in header and "name" in header
+          and "pb_mrq" in header, header)
+
+    db = make_db()
+    res = import_csv(db, csv_path)
+    check("下载产物可直接导入数据库",
+          res.ok and res.rows_ok == 3 and res.symbol == "600036.SH",
+          f"{res.errors[:1]} rows={res.rows_ok}")
+    row = db.query_one("SELECT name FROM instruments WHERE symbol='600036.SH'")
+    check("导入后股票名称入库", row is not None and row["name"] == "招商银行",
+          str(row and row["name"]))
+    svc = TradingService(db)
+    check("导入后出现在股票池",
+          "600036.SH" in [s["symbol"] for s in svc.symbols()])
+    db.close()
+
+
 def test_import_valuation():
     section("导入：股票名称与估值字段")
     db = make_db()
@@ -526,7 +598,7 @@ def test_import_real_file():
 def main():
     tests = [test_rules, test_matcher, test_import, test_session_flow, test_gate,
              test_random_session, test_export, test_signals, test_holding_days,
-             test_import_valuation, test_import_real_file]
+             test_downloader, test_import_valuation, test_import_real_file]
     for t in tests:
         try:
             t()
