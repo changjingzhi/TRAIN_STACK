@@ -71,15 +71,21 @@ def _date_of(raw) -> date | None:
 
 
 def _summarize_trades(rows: list[dict]) -> dict:
-    """胜率汇总：笔数 / 胜 / 负 / 胜率（无交易为 None）/ 已实现盈亏"""
+    """胜率汇总：笔数 / 胜 / 负 / 胜率 / 平均持仓天数 / 已实现盈亏
+
+    无交易的窗口 win_rate 为 None；无持仓天数数据时 avg_holding_days 为 None。
+    """
     trades = len(rows)
     wins = sum(1 for r in rows if r["win"])
     losses = trades - wins
+    holds = [float(r["holding_days"]) for r in rows
+             if r.get("holding_days") is not None]
     return {
         "trades": trades,
         "wins": wins,
         "losses": losses,
         "win_rate": (wins / trades * 100) if trades else None,
+        "avg_holding_days": (sum(holds) / len(holds)) if holds else None,
         "realized": round_money(sum(r["pnl"] for r in rows)),
     }
 
@@ -839,18 +845,25 @@ class TradingService:
             fills = self._all_fills(sid)
             if not fills:
                 continue
+            bars = self.load_bars(srow["symbol"], srow["adjust"])
+            # 持仓天数：按卖出成交 id 关联（与「平均持仓天数」同一口径，含开仓日与平仓日）
+            info_map = journal.closed_trade_info(bars, fills) if bars else {}
+            sym_name = self.symbol_name(srow["symbol"])
             fallback = _date_of(srow["created_at"])
             for t in _replay_closed_trades(fills):
                 day = _date_of(t["created_at"]) or fallback
                 if day is None:
                     continue
+                info = info_map.get(t["fill_id"]) or {}
                 records.append({
                     "session_id": sid,
                     "symbol": srow["symbol"],
+                    "name": sym_name,
                     "date": day,
                     "pnl": t["pnl"],
                     "win": t["pnl"] > 0,
                     "trade_date": t["trade_date"],
+                    "holding_days": info.get("holding_days"),
                 })
 
         windows: dict[int, dict] = {}
@@ -864,12 +877,18 @@ class TradingService:
                 **_summarize_trades(sel),
             }
 
-        by_day: dict[date, list[dict]] = {}
+        # 每日明细按「操作日期 + 股票」分组（一天做了多只股票时分开显示）
+        buckets: dict[tuple[date, str], list[dict]] = {}
         for r in records:
-            by_day.setdefault(r["date"], []).append(r)
-        daily = [{"date": d.isoformat(), **_summarize_trades(by_day[d])}
-                 for d in sorted(by_day, reverse=True)]
-
+            buckets.setdefault((r["date"], r["symbol"]), []).append(r)
+        keys = sorted(buckets, key=lambda k: k[1])
+        keys.sort(key=lambda k: k[0], reverse=True)       # 日期倒序、同日内按代码
+        daily = [{
+            "date": d.isoformat(),
+            "symbol": sym,
+            "name": buckets[(d, sym)][0]["name"] or "",
+            **_summarize_trades(buckets[(d, sym)]),
+        } for d, sym in keys]
         return {
             "as_of": as_of.isoformat(),
             "sessions": len({r["session_id"] for r in records}),

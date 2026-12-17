@@ -674,7 +674,7 @@ def test_win_rate_stats():
     section("胜率统计：总胜率 / 近5·10·20日（按实际操作日期，跨训练局）")
     from datetime import date, timedelta
 
-    def alt_rows(n: int) -> list[str]:
+    def alt_rows(n: int, symbol: str = "600110.SH") -> list[str]:
         """收盘价 10.00 / 10.50 交替的合成日线（偶数根 10.00、奇数根 10.50）"""
         from datetime import datetime as _dt
         rows, d, i = [], _dt(2024, 1, 2), 0
@@ -683,7 +683,7 @@ def test_win_rate_stats():
                 close = 10.00 if i % 2 == 0 else 10.50
                 pre = 10.50 if i % 2 == 0 and i > 0 else 10.00
                 rows.append(
-                    f"600110.SH,{d:%Y-%m-%d},{close:.2f},{close * 1.01:.2f},"
+                    f"{symbol},{d:%Y-%m-%d},{close:.2f},{close * 1.01:.2f},"
                     f"{close * 0.99:.2f},{close:.2f},1000000,10000000,{pre:.2f},"
                     f"{(close / pre - 1) * 100:.2f},1.0,1,0,qfq,test")
                 i += 1
@@ -759,26 +759,84 @@ def test_win_rate_stats():
     check("每日明细当日为 1 胜",
           res["daily"][0]["wins"] == 1 and res["daily"][0]["trades"] == 1,
           str(res["daily"][0]))
+    check("平均持仓天数 = 2.0（买入次日卖出，含首尾）",
+          abs((total["avg_holding_days"] or 0) - 2.0) < 1e-9,
+          str(total.get("avg_holding_days")))
+    check("窗口 / 明细也带平均持仓天数",
+          all(abs(res["windows"][n]["avg_holding_days"] - 2.0) < 1e-9
+              for n in (5, 10, 20))
+          and all(abs(d["avg_holding_days"] - 2.0) < 1e-9 for d in res["daily"]),
+          str(res["daily"][0]))
+    check("明细带股票代码与名称字段",
+          res["daily"][0]["symbol"] == "600110.SH"
+          and "name" in res["daily"][0], str(res["daily"][0]))
 
     # 成交缺少 created_at 时回退到训练局 created_at
-    db.execute("UPDATE sessions SET created_at='2026-12-15T09:00:00' WHERE id=?", (sid,))
+    db.execute("UPDATE sessions SET created_at=? WHERE id=?",
+               (f"{today.isoformat()}T09:00:00", sid))
     db.conn.execute("UPDATE fills SET created_at=NULL WHERE id=?", (sells[0]["id"],))
     db.conn.commit()
     res2 = svc.win_rate_stats(today=today)
     check("created_at 缺失回退训练局日期",
           res2["total"]["trades"] == 7
-          and any(d["date"] == "2026-12-15" and d["wins"] == 1
+          and any(d["date"] == today.isoformat() and d["wins"] == 1
                   for d in res2["daily"]),
           str(res2["daily"][:2]))
     check("回退后近 5 日仍为 2 笔", res2["windows"][5]["trades"] == 2,
           str(res2["windows"][5]))
 
+    # 跨股票：第二只标的（1 笔 2 天盈利 + 1 笔 3 天亏损）按「日期 + 股票」分开汇总
+    write_csv(tmp / "000001.SZ_1d.csv", alt_rows(30, "000001.SZ"))
+    import_csv(db, tmp / "000001.SZ_1d.csv")
+    sid_b = svc.create_session("000001.SZ", initial_cash=100000, warmup=0)
+    svc.place_order("buy", 1000)               # bar0 10.00
+    svc.advance()                              # bar1 10.50
+    svc.place_order("sell", 1000)              # 盈，持仓 2 天
+    svc.advance()                              # bar2 10.00
+    svc.place_order("buy", 1000)
+    svc.advance()                              # bar3 10.50
+    svc.advance()                              # bar4 10.00
+    svc.place_order("sell", 1000)              # 亏，持仓 3 天
+    sells_b = [dict(r) for r in db.query(
+        "SELECT id FROM fills WHERE session_id=? AND side='sell' ORDER BY id", (sid_b,))]
+    db.conn.executemany(
+        "UPDATE fills SET created_at=? WHERE id=?",
+        [(f"{today.isoformat()}T11:00:00", sells_b[0]["id"]),
+         (f"{(today - timedelta(days=3)).isoformat()}T11:00:00", sells_b[1]["id"])])
+    db.conn.commit()
+
+    res3 = svc.win_rate_stats(today=today)
+    t3 = res3["total"]
+    check("跨股票合并：9 笔 / 5 胜 / 4 负",
+          t3["trades"] == 9 and t3["wins"] == 5 and t3["losses"] == 4, str(t3))
+    check("跨股票平均持仓 2.11 天（7×2 + 2 + 3）",
+          abs(t3["avg_holding_days"] - 19 / 9) < 1e-9, str(t3.get("avg_holding_days")))
+    d_today = [d for d in res3["daily"] if d["date"] == today.isoformat()]
+    check("同日多股票按代码分开成两行",
+          len(d_today) == 2
+          and [d["symbol"] for d in d_today] == ["000001.SZ", "600110.SH"],
+          str([(d["date"], d["symbol"]) for d in d_today]))
+    row_b = next(d for d in d_today if d["symbol"] == "000001.SZ")
+    check("第二只股票明细：当日 1 胜 / 均持 2.0 天",
+          row_b["trades"] == 1 and row_b["wins"] == 1
+          and abs(row_b["avg_holding_days"] - 2.0) < 1e-9, str(row_b))
+    row_b3 = next(d for d in res3["daily"]
+                  if d["symbol"] == "000001.SZ" and d["date"] == (today - timedelta(days=3)).isoformat())
+    check("第二只股票亏损日：1 负 / 均持 3.0 天",
+          row_b3["losses"] == 1 and abs(row_b3["avg_holding_days"] - 3.0) < 1e-9,
+          str(row_b3))
+    check("近 5 日窗口跨股票：4 笔 3 胜",
+          res3["windows"][5]["trades"] == 4 and res3["windows"][5]["wins"] == 3
+          and res3["windows"][5]["losses"] == 1,
+          str(res3["windows"][5]))
+
     # 空库
     db2 = make_db()
     svc2 = TradingService(db2)
     empty = svc2.win_rate_stats(today=today)
-    check("空库：总胜率 None / 各窗口 0 笔",
+    check("空库：总胜率 None / 各窗口 0 笔 / 均持 None",
           empty["total"]["trades"] == 0 and empty["total"]["win_rate"] is None
+          and empty["total"]["avg_holding_days"] is None
           and all(empty["windows"][n]["trades"] == 0
                   and empty["windows"][n]["win_rate"] is None for n in (5, 10, 20)),
           str(empty))

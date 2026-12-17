@@ -26,8 +26,9 @@ QHeaderView::section { background:#151a21; color:#848e9c; border:none;
                        padding:4px; }
 """
 
-TABLE_HEADERS = ["操作日期", "平仓笔数", "胜", "负", "胜率", "已实现盈亏"]
-TABLE_WIDTHS = [104, 78, 48, 48, 78]
+TABLE_HEADERS = ["操作日期", "股票", "平仓笔数", "胜", "负", "胜率",
+                 "平均持仓天数", "已实现盈亏"]
+TABLE_WIDTHS = [96, 130, 68, 38, 38, 68, 88]
 
 
 class WinRateDialog(QtWidgets.QDialog):
@@ -37,7 +38,7 @@ class WinRateDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle("胜率统计")
         self.setObjectName("winRateStats")
-        self.resize(700, 560)
+        self.resize(740, 590)
         self.setModal(False)
         self.setWindowFlags(QtCore.Qt.WindowType.Window
                             | QtCore.Qt.WindowType.FramelessWindowHint)
@@ -111,6 +112,11 @@ class WinRateDialog(QtWidgets.QDialog):
         self.lbl_total_realized.setAlignment(
             QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
         right.addWidget(self.lbl_total_realized)
+        self.lbl_total_hold = QtWidgets.QLabel("—")
+        self.lbl_total_hold.setObjectName("wrCap")
+        self.lbl_total_hold.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        right.addWidget(self.lbl_total_hold)
         hl.addLayout(right)
         body.addWidget(hero)
 
@@ -129,14 +135,18 @@ class WinRateDialog(QtWidgets.QDialog):
             rate.setStyleSheet(f"font-size:20px; font-weight:700; color:{MUTED};")
             detail = QtWidgets.QLabel("无平仓交易")
             detail.setObjectName("wrCap")
+            hold = QtWidgets.QLabel("")
+            hold.setObjectName("wrCap")
             rng = QtWidgets.QLabel("")
             rng.setObjectName("wrCap")
             v.addWidget(cap)
             v.addWidget(rate)
             v.addWidget(detail)
+            v.addWidget(hold)
             v.addWidget(rng)
             wrow.addWidget(card, 1)
-            self._win_cards[n] = {"rate": rate, "detail": detail, "range": rng}
+            self._win_cards[n] = {"rate": rate, "detail": detail,
+                                  "hold": hold, "range": rng}
         body.addLayout(wrow)
 
         # -------- 趋势判断 --------
@@ -145,7 +155,10 @@ class WinRateDialog(QtWidgets.QDialog):
         self.lbl_trend.setWordWrap(True)
         body.addWidget(self.lbl_trend)
 
-        # -------- 每日明细 --------
+        # -------- 每日明细（按操作日期 + 股票） --------
+        lbl_daily = QtWidgets.QLabel("每日明细（按操作日期 · 股票）")
+        lbl_daily.setObjectName("wrCap")
+        body.addWidget(lbl_daily)
         self.table = QtWidgets.QTableWidget(0, len(TABLE_HEADERS))
         self.table.setHorizontalHeaderLabels(TABLE_HEADERS)
         self.table.verticalHeader().setVisible(False)
@@ -211,6 +224,9 @@ class WinRateDialog(QtWidgets.QDialog):
                 f"累计已实现盈亏 {realized:+,.2f}")
             self.lbl_total_realized.setStyleSheet(
                 f"color:{color}; font-size:12px; font-weight:600;")
+            avg_hold = total.get("avg_holding_days")
+            self.lbl_total_hold.setText(
+                "平均持仓 —" if avg_hold is None else f"平均持仓 {float(avg_hold):.1f} 天")
         else:
             self.lbl_total_rate.setText("—")
             self.lbl_total_rate.setStyleSheet(
@@ -218,6 +234,7 @@ class WinRateDialog(QtWidgets.QDialog):
             self.lbl_total_detail.setText("还没有已平仓交易")
             self.lbl_total_realized.setText("—")
             self.lbl_total_realized.setStyleSheet(f"color:{DIM}; font-size:12px;")
+            self.lbl_total_hold.setText("平均持仓 —")
 
         windows = data.get("windows") or {}
         for n in (5, 10, 20):
@@ -236,11 +253,15 @@ class WinRateDialog(QtWidgets.QDialog):
                 card["detail"].setText(
                     f"{int(w.get('wins') or 0)} 胜 / {int(w.get('losses') or 0)} 负 · "
                     f"{t} 笔")
+                hold = w.get("avg_holding_days")
+                card["hold"].setText(
+                    "均持 —" if hold is None else f"均持 {float(hold):.1f} 天")
             else:
                 card["rate"].setText("—")
                 card["rate"].setStyleSheet(
                     f"font-size:20px; font-weight:700; color:{MUTED};")
                 card["detail"].setText("无平仓交易")
+                card["hold"].setText("")
 
         self._set_trend(trades, windows)
         self._set_daily(data.get("daily") or [])
@@ -281,18 +302,23 @@ class WinRateDialog(QtWidgets.QDialog):
             rate = row.get("win_rate")
             rate_txt = "—" if rate is None else f"{float(rate):.1f}%"
             pnl = float(row.get("realized") or 0.0)
+            hold = row.get("avg_holding_days")
+            hold_txt = "—" if hold is None else f"{float(hold):.1f} 天"
+            stock = f"{row.get('symbol') or ''} {row.get('name') or ''}".strip()
             vals = [
                 str(row.get("date") or ""),
+                stock,
                 str(int(row.get("trades") or 0)),
                 str(int(row.get("wins") or 0)),
                 str(int(row.get("losses") or 0)),
                 rate_txt,
+                hold_txt,
                 f"{pnl:+,.2f}",
             ]
             for c, val in enumerate(vals):
                 item = QtWidgets.QTableWidgetItem(val)
                 item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                if c == 5:
+                if c == 7:
                     color = UP if pnl > 0 else (DOWN if pnl < 0 else DIM)
                     item.setForeground(QtGui.QColor(color))
                 self.table.setItem(r, c, item)

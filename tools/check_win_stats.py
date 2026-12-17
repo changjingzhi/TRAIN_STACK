@@ -115,6 +115,8 @@ def main() -> int:
           and "2 胜 / 2 负" in dlg.lbl_total_detail.text()
           and "共 4 笔" in dlg.lbl_total_detail.text(),
           f"{dlg.lbl_total_rate.text()} / {dlg.lbl_total_detail.text()}")
+    check("总平均持仓天数显示 2.0 天",
+          dlg.lbl_total_hold.text() == "平均持仓 2.0 天", dlg.lbl_total_hold.text())
     w = dlg._win_cards
     check("近 5 日 = 100.0%（1 笔）",
           w[5]["rate"].text() == "100.0%" and "1 笔" in w[5]["detail"].text(),
@@ -125,6 +127,9 @@ def main() -> int:
     check("近 20 日 = 50.0%（4 笔 2 胜）",
           w[20]["rate"].text() == "50.0%" and "4 笔" in w[20]["detail"].text(),
           f"{w[20]['rate'].text()} / {w[20]['detail'].text()}")
+    check("三个窗口都显示平均持仓天数",
+          all(w[n]["hold"].text() == "均持 2.0 天" for n in (5, 10, 20)),
+          str({n: w[n]["hold"].text() for n in (5, 10, 20)}))
     check("日期区间显示",
           bool(w[5]["range"].text()) and "~" in w[5]["range"].text(),
           w[5]["range"].text())
@@ -132,13 +137,22 @@ def main() -> int:
           "提升" in dlg.lbl_trend.text() and "+50.0" in dlg.lbl_trend.text()
           and "#f6465d" in dlg.lbl_trend.styleSheet(),
           f"{dlg.lbl_trend.text()} / {dlg.lbl_trend.styleSheet()}")
+    headers = [dlg.table.horizontalHeaderItem(c).text()
+                for c in range(dlg.table.columnCount())]
+    check("每日明细表头含股票与平均持仓天数",
+          "股票" in headers and "平均持仓天数" in headers, str(headers))
     check("每日明细 4 行且首行为今天 1 胜",
           dlg.table.rowCount() == 4
           and dlg.table.item(0, 0).text() == today.isoformat()
-          and dlg.table.item(0, 4).text() == "100.0%"
-          and dlg.table.item(0, 5).text().startswith("+"),
+          and "600110.SH" in dlg.table.item(0, 1).text()
+          and "诺德股份" in dlg.table.item(0, 1).text()
+          and dlg.table.item(0, 2).text() == "1"
+          and dlg.table.item(0, 5).text() == "100.0%"
+          and dlg.table.item(0, 6).text() == "2.0 天"
+          and dlg.table.item(0, 7).text().startswith("+"),
           f"{dlg.table.rowCount()} / "
-          f"{dlg.table.item(0, 0).text() if dlg.table.rowCount() else ''}")
+          f"{[(dlg.table.item(0, c).text() if dlg.table.rowCount() else '')
+             for c in range(len(headers))]}")
 
     # ---------------- 自动刷新 + 跨训练局 ----------------
     sid2 = svc.create_session("600110.SH", start_index=20, initial_cash=100000, warmup=0)
@@ -160,22 +174,28 @@ def main() -> int:
           w[5]["rate"].text() == "100.0%" and "2 笔" in w[5]["detail"].text(),
           f"{w[5]['rate'].text()} / {w[5]['detail'].text()}")
     check("每日明细今天更新为 2 笔",
-          dlg.table.item(0, 1).text() == "2" and dlg.table.item(0, 2).text() == "2",
-          f"{dlg.table.item(0, 1).text()} / {dlg.table.item(0, 2).text()}")
+          dlg.table.item(0, 2).text() == "2" and dlg.table.item(0, 3).text() == "2"
+          and dlg.table.item(0, 6).text() == "2.0 天",
+          f"{dlg.table.item(0, 2).text()} / {dlg.table.item(0, 3).text()} / "
+          f"{dlg.table.item(0, 6).text()}")
+    check("刷新后平均持仓仍为 2.0 天",
+          dlg.lbl_total_hold.text() == "平均持仓 2.0 天", dlg.lbl_total_hold.text())
 
     # ---------------- 空数据占位 ----------------
     dlg2 = WinRateDialog()
     dlg2.set_data({
         "as_of": "2026-12-17", "sessions": 0, "days": 0,
         "total": {"trades": 0, "wins": 0, "losses": 0, "win_rate": None,
-                  "realized": 0.0},
+                  "avg_holding_days": None, "realized": 0.0},
         "windows": {n: {"days": n, "start": "2026-12-13", "end": "2026-12-17",
                         "trades": 0, "wins": 0, "losses": 0, "win_rate": None,
-                        "realized": 0.0} for n in (5, 10, 20)},
+                        "avg_holding_days": None, "realized": 0.0}
+                    for n in (5, 10, 20)},
         "daily": [],
     })
     check("空数据：总胜率 — / 空状态提示",
           dlg2.lbl_total_rate.text() == "—"
+          and dlg2.lbl_total_hold.text() == "平均持仓 —"
           and dlg2.table.isHidden() is True
           and dlg2.lbl_empty.isHidden() is False,
           f"{dlg2.lbl_total_rate.text()} table_hidden={dlg2.table.isHidden()}")
