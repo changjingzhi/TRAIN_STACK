@@ -670,6 +670,122 @@ def test_index_and_summary():
     db.close()
 
 
+def test_win_rate_stats():
+    section("胜率统计：总胜率 / 近5·10·20日（按实际操作日期，跨训练局）")
+    from datetime import date, timedelta
+
+    def alt_rows(n: int) -> list[str]:
+        """收盘价 10.00 / 10.50 交替的合成日线（偶数根 10.00、奇数根 10.50）"""
+        from datetime import datetime as _dt
+        rows, d, i = [], _dt(2024, 1, 2), 0
+        while len(rows) < n:
+            if d.weekday() < 5:
+                close = 10.00 if i % 2 == 0 else 10.50
+                pre = 10.50 if i % 2 == 0 and i > 0 else 10.00
+                rows.append(
+                    f"600110.SH,{d:%Y-%m-%d},{close:.2f},{close * 1.01:.2f},"
+                    f"{close * 0.99:.2f},{close:.2f},1000000,10000000,{pre:.2f},"
+                    f"{(close / pre - 1) * 100:.2f},1.0,1,0,qfq,test")
+                i += 1
+            d += timedelta(days=1)
+        return rows
+
+    db = make_db()
+    tmp = Path(db.path).parent
+    write_csv(tmp / "600110.SH_1d.csv", alt_rows(30))
+    import_csv(db, tmp / "600110.SH_1d.csv")
+    svc = TradingService(db)
+    sid = svc.create_session("600110.SH", initial_cash=100000, warmup=0)
+
+    def goto(idx: int) -> None:
+        while svc.state().cursor_index < idx:
+            svc.advance()
+
+    # 7 笔平仓：W1 W2 L1 L2 W3 L3 W4（偶数根买→次日卖为盈，奇数根买→次日卖为亏）
+    plan = [(0, 1), (2, 3), (5, 6), (7, 8), (10, 11), (13, 14), (16, 17)]
+    for bi, si in plan:
+        goto(bi)
+        r, _ = svc.place_order("buy", 1000)
+        if not r.ok:
+            check(f"买入成交 idx={bi}", False, r.reason)
+        goto(si)
+        r, _ = svc.place_order("sell", 1000)
+        if not r.ok:
+            check(f"卖出成交 idx={si}", False, r.reason)
+
+    sells = [dict(r) for r in db.query(
+        "SELECT id FROM fills WHERE session_id=? AND side='sell' "
+        "ORDER BY trade_date, id", (sid,))]
+    check("生成 7 笔已平仓卖出", len(sells) == 7, f"{len(sells)}")
+
+    today = date(2026, 12, 17)
+    # 依次为 W1 W2 L1 L2 W3 L3 W4 分配实际日期（含边界：today-4 在 5 日内、today-5 不在、today-19 在 20 日内、today-20 不在）
+    offsets = [0, 4, 5, 9, 10, 19, 20]
+    db.conn.executemany(
+        "UPDATE fills SET created_at=? WHERE id=?",
+        [(f"{(today - timedelta(days=off)).isoformat()}T10:00:00", s["id"])
+         for s, off in zip(sells, offsets)])
+    db.conn.commit()
+
+    res = svc.win_rate_stats(today=today)
+    total = res["total"]
+    check("统计截至日 = 传入日期", res["as_of"] == "2026-12-17", res["as_of"])
+    check("总胜率：7 笔 / 4 胜 / 3 负",
+          total["trades"] == 7 and total["wins"] == 4 and total["losses"] == 3,
+          str(total))
+    check("总胜率数值", abs(total["win_rate"] - 4 / 7 * 100) < 1e-6,
+          str(total["win_rate"]))
+    check("总已实现盈亏与本局 stats 一致",
+          abs(total["realized"] - svc.stats(sid)["realized"]) < 0.01,
+          f"{total['realized']} vs {svc.stats(sid)['realized']}")
+    check("参与统计的训练局数 / 天数", res["sessions"] == 1 and res["days"] == 7,
+          f"{res['sessions']} / {res['days']}")
+
+    w5, w10, w20 = res["windows"][5], res["windows"][10], res["windows"][20]
+    check("近 5 日：边界含 today-4，2 笔全胜",
+          w5["trades"] == 2 and w5["wins"] == 2 and abs(w5["win_rate"] - 100) < 1e-6
+          and w5["start"] == "2026-12-13" and w5["end"] == "2026-12-17",
+          str(w5))
+    check("近 10 日：4 笔 2 胜（today-5 纳入、today-9 纳入）",
+          w10["trades"] == 4 and w10["wins"] == 2 and w10["losses"] == 2,
+          str(w10))
+    check("近 20 日：6 笔 3 胜（today-19 纳入、today-20 排除）",
+          w20["trades"] == 6 and w20["wins"] == 3 and w20["losses"] == 3,
+          str(w20))
+    check("每日明细按日期倒序且共 7 天",
+          len(res["daily"]) == 7 and res["daily"][0]["date"] == "2026-12-17"
+          and res["daily"][-1]["date"] == "2026-11-27",
+          str([d["date"] for d in res["daily"]]))
+    check("每日明细当日为 1 胜",
+          res["daily"][0]["wins"] == 1 and res["daily"][0]["trades"] == 1,
+          str(res["daily"][0]))
+
+    # 成交缺少 created_at 时回退到训练局 created_at
+    db.execute("UPDATE sessions SET created_at='2026-12-15T09:00:00' WHERE id=?", (sid,))
+    db.conn.execute("UPDATE fills SET created_at=NULL WHERE id=?", (sells[0]["id"],))
+    db.conn.commit()
+    res2 = svc.win_rate_stats(today=today)
+    check("created_at 缺失回退训练局日期",
+          res2["total"]["trades"] == 7
+          and any(d["date"] == "2026-12-15" and d["wins"] == 1
+                  for d in res2["daily"]),
+          str(res2["daily"][:2]))
+    check("回退后近 5 日仍为 2 笔", res2["windows"][5]["trades"] == 2,
+          str(res2["windows"][5]))
+
+    # 空库
+    db2 = make_db()
+    svc2 = TradingService(db2)
+    empty = svc2.win_rate_stats(today=today)
+    check("空库：总胜率 None / 各窗口 0 笔",
+          empty["total"]["trades"] == 0 and empty["total"]["win_rate"] is None
+          and all(empty["windows"][n]["trades"] == 0
+                  and empty["windows"][n]["win_rate"] is None for n in (5, 10, 20)),
+          str(empty))
+    db2.close()
+    db.close()
+
+
 def test_import_valuation():
     section("导入：股票名称与估值字段")
     db = make_db()
@@ -726,8 +842,8 @@ def test_import_real_file():
 def main():
     tests = [test_rules, test_matcher, test_import, test_session_flow, test_gate,
              test_random_session, test_export, test_signals, test_holding_days,
-             test_downloader, test_index_and_summary, test_import_valuation,
-             test_import_real_file]
+             test_downloader, test_index_and_summary, test_win_rate_stats,
+             test_import_valuation, test_import_real_file]
     for t in tests:
         try:
             t()

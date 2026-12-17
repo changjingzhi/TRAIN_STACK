@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import random
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 from .config import (DEFAULT_FEE, DEFAULT_FILL_MODEL, FILL_MODEL_CLOSE,
                      FILL_MODEL_NEXT_OPEN, FeeConfig)
@@ -26,6 +26,62 @@ INDEX_PREFERENCE = ("000300.SH", "000001.SH", "399001.SZ", "399006.SZ")
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _replay_closed_trades(fills: list[dict]) -> list[dict]:
+    """按时间顺序回放成交（移动加权成本），逐笔卖出计算已实现盈亏
+
+    口径与 stats() 完全一致：
+    - 买入成本含成交额、佣金、过户费
+    - 卖出盈亏 = (卖价 − 成本价) × 股数 − 佣金 − 印花税 − 过户费
+    返回 [{fill_id, pnl, trade_date, created_at}]（每笔卖出平仓一条）。
+    """
+    qty = 0
+    avg = 0.0
+    out: list[dict] = []
+    for f in fills:
+        if f["side"] == "buy":
+            new_qty = qty + f["qty"]
+            cost = avg * qty + f["gross"] + f["commission"] + f["transfer_fee"]
+            avg = cost / new_qty if new_qty else 0.0
+            qty = new_qty
+        else:
+            pnl = ((f["price"] - avg) * f["qty"]
+                   - (f["commission"] + f["stamp_tax"] + f["transfer_fee"]))
+            out.append({
+                "fill_id": int(f["id"]),
+                "pnl": float(pnl),
+                "trade_date": f["trade_date"],
+                "created_at": f.get("created_at") or "",
+            })
+            qty = max(0, qty - f["qty"])
+            if qty == 0:
+                avg = 0.0
+    return out
+
+
+def _date_of(raw) -> date | None:
+    """从 ISO 时间字符串里取日期（YYYY-MM-DD）；无法解析返回 None"""
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw)[:10])
+    except ValueError:
+        return None
+
+
+def _summarize_trades(rows: list[dict]) -> dict:
+    """胜率汇总：笔数 / 胜 / 负 / 胜率（无交易为 None）/ 已实现盈亏"""
+    trades = len(rows)
+    wins = sum(1 for r in rows if r["win"])
+    losses = trades - wins
+    return {
+        "trades": trades,
+        "wins": wins,
+        "losses": losses,
+        "win_rate": (wins / trades * 100) if trades else None,
+        "realized": round_money(sum(r["pnl"] for r in rows)),
+    }
 
 
 @dataclass
@@ -724,26 +780,10 @@ class TradingService:
         if row is None:
             return {}
         sid = row["id"]
-        fills = [dict(r) for r in self.db.query(
-            "SELECT * FROM fills WHERE session_id=? ORDER BY trade_date, id", (sid,))]
-
-        qty = 0
-        avg = 0.0
-        wins: list[float] = []
-        losses: list[float] = []
-        for f in fills:
-            if f["side"] == "buy":
-                new_qty = qty + f["qty"]
-                cost = avg * qty + f["gross"] + f["commission"] + f["transfer_fee"]
-                avg = cost / new_qty if new_qty else 0.0
-                qty = new_qty
-            else:
-                pnl = (f["price"] - avg) * f["qty"] - (f["commission"] + f["stamp_tax"]
-                                                       + f["transfer_fee"])
-                (wins if pnl > 0 else losses).append(pnl)
-                qty = max(0, qty - f["qty"])
-                if qty == 0:
-                    avg = 0.0
+        fills = self._all_fills(sid)
+        closed = _replay_closed_trades(fills)
+        wins = [t["pnl"] for t in closed if t["pnl"] > 0]
+        losses = [t["pnl"] for t in closed if t["pnl"] <= 0]
 
         snaps = [dict(r) for r in self.db.query(
             "SELECT * FROM equity_snapshots WHERE session_id=? ORDER BY date", (sid,))]
@@ -773,6 +813,70 @@ class TradingService:
             "return_pct": (equity / float(row["initial_cash"]) - 1) * 100,
             "max_drawdown": max_dd,
             "days": len(snaps),
+        }
+
+    def win_rate_stats(self, today: date | str | None = None) -> dict:
+        """全部训练局的胜率统计（按实际操作日期分自然日）
+
+        - 总胜率：所有训练局的已平仓（卖出）交易合并，胜 = 扣费后盈亏 > 0
+        - 近 5/10/20 日：以 today（默认今天）为终点、含当天的自然日窗口
+        - 操作日期取卖出成交的 fills.created_at 日期；缺失时回退训练局 created_at
+        - 无交易的窗口 win_rate 为 None（界面显示「—」）
+        """
+        if today is None:
+            as_of = date.today()
+        elif isinstance(today, datetime):
+            as_of = today.date()
+        elif isinstance(today, date):
+            as_of = today
+        else:
+            as_of = date.fromisoformat(str(today)[:10])
+
+        records: list[dict] = []
+        for srow in self.db.query(
+                "SELECT id, symbol, adjust, created_at FROM sessions ORDER BY id"):
+            sid = int(srow["id"])
+            fills = self._all_fills(sid)
+            if not fills:
+                continue
+            fallback = _date_of(srow["created_at"])
+            for t in _replay_closed_trades(fills):
+                day = _date_of(t["created_at"]) or fallback
+                if day is None:
+                    continue
+                records.append({
+                    "session_id": sid,
+                    "symbol": srow["symbol"],
+                    "date": day,
+                    "pnl": t["pnl"],
+                    "win": t["pnl"] > 0,
+                    "trade_date": t["trade_date"],
+                })
+
+        windows: dict[int, dict] = {}
+        for n in (5, 10, 20):
+            start = as_of - timedelta(days=n - 1)
+            sel = [r for r in records if start <= r["date"] <= as_of]
+            windows[n] = {
+                "days": n,
+                "start": start.isoformat(),
+                "end": as_of.isoformat(),
+                **_summarize_trades(sel),
+            }
+
+        by_day: dict[date, list[dict]] = {}
+        for r in records:
+            by_day.setdefault(r["date"], []).append(r)
+        daily = [{"date": d.isoformat(), **_summarize_trades(by_day[d])}
+                 for d in sorted(by_day, reverse=True)]
+
+        return {
+            "as_of": as_of.isoformat(),
+            "sessions": len({r["session_id"] for r in records}),
+            "days": len(daily),
+            "total": _summarize_trades(records),
+            "windows": windows,
+            "daily": daily,
         }
 
     def trade_history(self, limit: int = 500) -> list[dict]:

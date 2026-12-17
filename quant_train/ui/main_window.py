@@ -24,6 +24,7 @@ from .session_summary_dialog import SessionSummaryDialog
 from .settings_dialog import SettingsDialog, ask_wait_seconds
 from .theme import DARK_QSS, dark_titlebar
 from .tradebar import TradeBar
+from .win_rate_dialog import WinRateDialog
 
 # 默认布局版本：改动默认面板尺寸/面板集合时 +1，使旧的状态缓存失效一次
 LAYOUT_VERSION = 6
@@ -386,6 +387,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._data_manager: DataManagerDialog | None = None
         self._download: DownloadDialog | None = None
         self._summary: SessionSummaryDialog | None = None
+        self._win_stats: WinRateDialog | None = None
 
         self.setWindowTitle(f"{APP_TITLE}  v{__import__('quant_train').__version__}")
         self.resize(1240, 700)
@@ -492,6 +494,8 @@ class MainWindow(QtWidgets.QMainWindow):
                           "打开决策日志窗口（含成交价与盈亏）"))
         bar.addAction(act("量价知识", self.open_knowledge,
                           "复习量价关系：12 种典型形态与优先级"))
+        bar.addAction(act("胜率统计", self.open_win_stats,
+                          "查看总胜率与近 5/10/20 日胜率（按操作日期，全部训练局）"))
         bar.addSeparator()
 
         bar.addAction(act("新建训练", self.on_new_session))
@@ -531,6 +535,7 @@ class MainWindow(QtWidgets.QMainWindow):
         m_view.addAction(act("决策日志…", lambda: self.open_records("decisions")))
         m_view.addAction(act("量价知识…", self.open_knowledge))
         m_view.addAction(act("本局结算…", lambda: self.open_session_summary()))
+        m_view.addAction(act("胜率统计…", self.open_win_stats))
         m_view.addSeparator()
         m_view.addAction(act("保存当前布局…", self.on_save_layout))
         m_view.addAction(act("载入已存布局…", self.on_load_layout))
@@ -588,6 +593,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def refresh_all(self, rebuild_chart: bool = True) -> None:
         st = self.svc.state()
         stats = self.svc.stats()
+        if self._win_stats is not None and self._win_stats.isVisible():
+            self._win_stats.set_data(self.svc.win_rate_stats())
         # 买入前置条件：当天已完成「当前评估」
         assessed = bool(st is not None and self.svc.has_review(st.cursor_date))
         self.trade_bar.update_state(st, stats, assessed=assessed)
@@ -1087,6 +1094,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self._knowledge.show()
         self._knowledge.raise_()
         self._knowledge.activateWindow()
+
+    def open_win_stats(self) -> None:
+        """胜率统计：全部训练局的总胜率 + 近 5/10/20 日胜率（按实际操作日期）"""
+        if self._win_stats is None:
+            self._win_stats = WinRateDialog(self)
+        self._win_stats.set_data(self.svc.win_rate_stats())
+        self._win_stats.show()
+        self._win_stats.raise_()
+        self._win_stats.activateWindow()
 
     # ------------------------------------------------------------ 导出
     def on_export_txt(self) -> None:
