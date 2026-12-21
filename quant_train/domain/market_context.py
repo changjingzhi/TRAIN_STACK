@@ -54,8 +54,39 @@ VP_CATALOG: list[tuple[str, str, str]] = [
     ("★☆☆", "中位缩量滞涨", "方向待选择，等量能变化"),
 ]
 
+def _vp_sort_key(name: str) -> tuple[int, int, int, int]:
+    """下拉排序键：位置（高位含顶部 → 中位含中途 → 低位）→ 量能（放量 → 缩量）
+    → 方向（上涨 → 下跌 → 滞涨 → 滞跌）→ 高位优先于顶部"""
+    if name.startswith("高位"):
+        pos, sub = 0, 0
+    elif name.startswith("顶部"):
+        pos, sub = 0, 1
+    elif name.startswith(("中位", "中途", "下跌中途")):
+        pos, sub = 1, 0
+    elif name.startswith("低位"):
+        pos, sub = 2, 0
+    else:
+        pos, sub = 3, 0
+    vol = 0 if "放量" in name else 1 if "缩量" in name else 2
+    if name.endswith("上涨"):
+        dire = 0
+    elif name.endswith(("下跌", "阴跌")):
+        dire = 1
+    elif name.endswith("滞涨"):
+        dire = 2
+    elif name.endswith("滞跌"):
+        dire = 3
+    else:
+        dire = 4
+    return (pos, vol, dire, sub)
+
+
 # 用户在「当前评估」里可选量价状态（与量价知识弹窗的 22 种形态对齐）
-VP_CHOICES: list[str] = [name for _, name, _ in VP_CATALOG] + [VP_UNKNOWN, "看不清"]
+# 按「高 → 中 → 低」分组排列，方便挑选（知识弹窗仍按 VP_CATALOG 优先级展示）
+VP_CHOICES: list[str] = (
+    sorted((name for _, name, _ in VP_CATALOG), key=_vp_sort_key)
+    + [VP_UNKNOWN, "看不清"]
+)
 
 # ---------------------------------------------------------------- 可调阈值
 POSITION_WINDOW = 60        # 位置判断回看窗口（K 线根数）
