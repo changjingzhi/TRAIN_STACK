@@ -7,11 +7,14 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from ..domain.market_context import VP_CATALOG
+from ..domain.market_context import VP_CATALOG, vp_sort_key
 from .records_dialog import DIALOG_QSS, DialogHeader
 
 # 22 种典型量价形态（与「当前评估」下拉、程序研判共用同一份目录）
-VOLUME_PRICE_KNOWLEDGE: list[tuple[str, str, str]] = VP_CATALOG
+# 与下拉选项同序：高 → 中 → 低（组内放量 → 缩量、上涨 → 下跌 → 滞涨 → 滞跌）
+VOLUME_PRICE_KNOWLEDGE: list[tuple[str, str, str]] = sorted(
+    VP_CATALOG, key=lambda item: vp_sort_key(item[1])
+)
 
 STAR_COLORS = {"★★★": "#f6465d", "★★☆": "#f0b90b", "★☆☆": "#848e9c"}
 

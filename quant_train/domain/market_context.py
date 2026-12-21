@@ -54,9 +54,9 @@ VP_CATALOG: list[tuple[str, str, str]] = [
     ("★☆☆", "中位缩量滞涨", "方向待选择，等量能变化"),
 ]
 
-def _vp_sort_key(name: str) -> tuple[int, int, int, int]:
-    """下拉排序键：位置（高位含顶部 → 中位含中途 → 低位）→ 量能（放量 → 缩量）
-    → 方向（上涨 → 下跌 → 滞涨 → 滞跌）→ 高位优先于顶部"""
+def vp_sort_key(name: str) -> tuple[int, int, int, int]:
+    """量价形态排序键（下拉选项与量价知识共用）：位置（高位含顶部 → 中位含中途
+    → 低位）→ 量能（放量 → 缩量）→ 方向（上涨 → 下跌 → 滞涨 → 滞跌）→ 高位优先于顶部"""
     if name.startswith("高位"):
         pos, sub = 0, 0
     elif name.startswith("顶部"):
@@ -82,9 +82,9 @@ def _vp_sort_key(name: str) -> tuple[int, int, int, int]:
 
 
 # 用户在「当前评估」里可选量价状态（与量价知识弹窗的 22 种形态对齐）
-# 按「高 → 中 → 低」分组排列，方便挑选（知识弹窗仍按 VP_CATALOG 优先级展示）
+# 按「高 → 中 → 低」分组排列，方便挑选（知识弹窗同序展示）
 VP_CHOICES: list[str] = (
-    sorted((name for _, name, _ in VP_CATALOG), key=_vp_sort_key)
+    sorted((name for _, name, _ in VP_CATALOG), key=vp_sort_key)
     + [VP_UNKNOWN, "看不清"]
 )
 
