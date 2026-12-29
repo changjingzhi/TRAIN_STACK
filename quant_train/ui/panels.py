@@ -463,6 +463,7 @@ class ReviewPanel(QtWidgets.QWidget):
     """当前评估：常驻面板，不弹窗
 
     训练闭环：
+    - 只保留「趋势」「量价判断」两个选项
     - 先自己判断「量价状态」，保存后才会显示程序判断与是否一致（避免先看答案）
     - 程序同时给出 趋势阶段 / 均线排列 / 前期高点距离 / 价格结构，帮助判断是否追高
     - 保存当天评估之后，交易条才解锁买入
@@ -470,6 +471,7 @@ class ReviewPanel(QtWidgets.QWidget):
 
     RULE_OPTIONS = ["是", "否", "部分"]
     SELL_REASONS = ["（未卖出）", "主动止盈", "主动止损", "趋势走坏被动退出", "计划外退出"]
+    TIPS = ["做好风险控制", "不要带入情绪", "注意持仓时间"]
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -477,6 +479,10 @@ class ReviewPanel(QtWidgets.QWidget):
         self._ctx = None          # domain.market_context.MarketContext
         self._compare = ""        # 一致 / 不一致 / 未选择 / 程序无典型形态
         self._program = ""
+        self.setObjectName("reviewPanel")
+        self.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setStyleSheet("#reviewPanel { background:#0b0e11; }")
         lay = QtWidgets.QVBoxLayout(self)
         lay.setContentsMargins(6, 4, 6, 4)
         lay.setSpacing(3)
@@ -505,7 +511,7 @@ class ReviewPanel(QtWidgets.QWidget):
         top.addWidget(self.btn_export)
         lay.addLayout(top)
 
-        # ---- 2 列紧凑表单 ----
+        # ---- 评估选项：只保留「趋势」与「量价判断」 ----
         grid = QtWidgets.QGridLayout()
         grid.setContentsMargins(0, 0, 0, 0)
         grid.setHorizontalSpacing(6)
@@ -513,12 +519,6 @@ class ReviewPanel(QtWidgets.QWidget):
 
         self.cb_q1 = QtWidgets.QComboBox()
         self.cb_q1.addItems(["上涨", "震荡", "下跌", "单边趋势", "看不清"])
-        self.cb_q2 = QtWidgets.QComboBox()
-        self.cb_q2.addItems(["有 - 已做", "有 - 主动放弃", "没有机会"])
-        self.cb_q3 = QtWidgets.QComboBox()
-        self.cb_q3.addItems(["计划内执行", "临时起意", "按纪律放弃", "冲动交易", "无操作"])
-        self.cb_rule = QtWidgets.QComboBox()
-        self.cb_rule.addItems(self.RULE_OPTIONS)
 
         # 量价状态：与量价知识弹窗的 12 种形态对齐
         from ..domain.market_context import VP_CHOICES
@@ -527,42 +527,60 @@ class ReviewPanel(QtWidgets.QWidget):
         self.cb_vp.setCurrentText("看不清")
         self.cb_vp.setToolTip("先自己判断今天的量价状态；保存后显示程序判断并对照")
 
-        self.sp_stop = QtWidgets.QDoubleSpinBox()
+        # 旧评估项已从界面移除（机会 / 性质 / 规则 / 止损 / 卖出 / 关注）。
+        # 保留隐藏控件仅用于兼容旧保存 / 成交校准流程，界面不再展示。
+        self.cb_q2 = QtWidgets.QComboBox(self)
+        self.cb_q2.addItems(["有 - 已做", "有 - 主动放弃", "没有机会"])
+        self.cb_q3 = QtWidgets.QComboBox(self)
+        self.cb_q3.addItems(["计划内执行", "临时起意", "按纪律放弃", "冲动交易", "无操作"])
+        self.cb_rule = QtWidgets.QComboBox(self)
+        self.cb_rule.addItems(self.RULE_OPTIONS)
+        self.sp_stop = QtWidgets.QDoubleSpinBox(self)
         self.sp_stop.setRange(0, 100000)
         self.sp_stop.setDecimals(2)
-        self.sp_stop.setSuffix(" 元")
-        self.sp_stop.setSpecialValueText("未设置")
-        self.sp_stop.setToolTip("买入计划的止损价：明确这一笔最多能亏多少")
-
-        self.cb_sell = QtWidgets.QComboBox()
+        self.cb_sell = QtWidgets.QComboBox(self)
         self.cb_sell.addItems(self.SELL_REASONS)
-        self.cb_sell.setToolTip("卖出原因：区分主动止损 / 被动退出")
-
-        self.ed_q4 = QtWidgets.QLineEdit()
-        self.ed_q4.setPlaceholderText("明天要关注什么（可空）")
-        for w in (self.cb_q1, self.cb_q2, self.cb_q3, self.cb_rule, self.cb_vp,
+        self.ed_q4 = QtWidgets.QLineEdit(self)
+        for w in (self.cb_q2, self.cb_q3, self.cb_rule,
                   self.sp_stop, self.cb_sell, self.ed_q4):
+            w.hide()
+
+        for w in (self.cb_q1, self.cb_vp):
             w.setFixedHeight(22)
 
-        grid.addWidget(QtWidgets.QLabel("走势"), 0, 0)
+        def _field_label(text: str) -> QtWidgets.QLabel:
+            lb = QtWidgets.QLabel(text)
+            lb.setStyleSheet("color:#848e9c; font-size:12px;")
+            return lb
+
+        grid.addWidget(_field_label("趋势"), 0, 0)
         grid.addWidget(self.cb_q1, 0, 1)
-        grid.addWidget(QtWidgets.QLabel("机会"), 0, 2)
-        grid.addWidget(self.cb_q2, 0, 3)
-        grid.addWidget(QtWidgets.QLabel("性质"), 1, 0)
-        grid.addWidget(self.cb_q3, 1, 1)
-        grid.addWidget(QtWidgets.QLabel("规则"), 1, 2)
-        grid.addWidget(self.cb_rule, 1, 3)
-        grid.addWidget(QtWidgets.QLabel("量价"), 2, 0)
-        grid.addWidget(self.cb_vp, 2, 1, 1, 3)
-        grid.addWidget(QtWidgets.QLabel("止损"), 3, 0)
-        grid.addWidget(self.sp_stop, 3, 1)
-        grid.addWidget(QtWidgets.QLabel("卖出"), 3, 2)
-        grid.addWidget(self.cb_sell, 3, 3)
-        grid.addWidget(QtWidgets.QLabel("关注"), 4, 0)
-        grid.addWidget(self.ed_q4, 4, 1, 1, 3)
+        grid.addWidget(_field_label("量价判断"), 0, 2)
+        grid.addWidget(self.cb_vp, 0, 3)
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
         lay.addLayout(grid)
+
+        # ---- 提示与建议（占用已移除评估项的位置） ----
+        tips_bar = QtWidgets.QFrame()
+        tips_bar.setObjectName("tipsBar")
+        tips_bar.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_StyledBackground, True)
+        tips_bar.setStyleSheet(
+            "#tipsBar { background:#10151b; border:1px solid #2b3543; border-radius:4px; }")
+        tips_lay = QtWidgets.QVBoxLayout(tips_bar)
+        tips_lay.setContentsMargins(10, 4, 10, 4)
+        tips_lay.setSpacing(1)
+        tips_title = QtWidgets.QLabel("提示与建议")
+        tips_title.setStyleSheet("color:#f0b90b; font-size:11px; font-weight:700;")
+        tips_lay.addWidget(tips_title)
+        for i, tip in enumerate(self.TIPS, 1):
+            lb = QtWidgets.QLabel(
+                f"<span style='color:#f0b90b; font-weight:700;'>{i}.</span> {tip}")
+            lb.setTextFormat(QtCore.Qt.TextFormat.RichText)
+            lb.setStyleSheet("color:#eaecef; font-size:12px;")
+            tips_lay.addWidget(lb)
+        lay.addWidget(tips_bar)
 
         # ---- 程序研判（盘面结构，不含量价答案） ----
         self.lbl_market = QtWidgets.QLabel("大盘：—")
